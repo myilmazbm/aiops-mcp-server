@@ -110,7 +110,7 @@ public sealed record ZabbixProblemDetailDto
 
     public IReadOnlyList<ZabbixItemValueDto> Items { get; init; } = [];
 
-    /// <summary>What operators did with the problem, newest first.</summary>
+    /// <summary>What operators did with the problem, newest first. Since Zabbix 8.0 also what a maintenance window did; User is null then.</summary>
     public IReadOnlyList<ZabbixProblemUpdateDto> Updates { get; init; } = [];
 }
 
@@ -144,10 +144,14 @@ public sealed record ZabbixProblemUpdateDto
 {
     public DateTimeOffset? At { get; init; }
 
-    /// <summary>Null when the API account may not see that user.</summary>
+    /// <summary>Null when the API account may not see that user, or when Zabbix itself made the update.</summary>
     public string? User { get; init; }
 
-    /// <summary>closed | acknowledged | commented | severity changed | unacknowledged | suppressed | unsuppressed | ranked as cause | ranked as symptom</summary>
+    /// <summary>
+    /// closed | acknowledged | commented | severity changed | unacknowledged | suppressed | unsuppressed |
+    /// ranked as cause | ranked as symptom; since Zabbix 8.0 also suppressed by maintenance |
+    /// unsuppressed by maintenance | changed by event processing
+    /// </summary>
     public IReadOnlyList<string> Actions { get; init; } = [];
 
     public string? Message { get; init; }
