@@ -1,5 +1,6 @@
 using System.Text;
 using AiOps.Mcp.Alerts;
+using AiOps.Mcp.Tools.Grafana;
 using AiOps.Mcp.Tools.Zabbix;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Routing;
@@ -16,6 +17,7 @@ public class AlertWebhookTests
     private static WebhookTestClient ClientFor(string source) => new(source switch
     {
         "zabbix" => ZabbixWebhookHandler.HandleAsync,
+        "grafana" => GrafanaWebhookHandler.HandleAsync,
         _ => throw new ArgumentOutOfRangeException(nameof(source)),
     });
 
@@ -41,6 +43,7 @@ public class AlertWebhookTests
 
     [Theory]
     [InlineData("zabbix")]
+    [InlineData("grafana")]
     public async Task Every_webhook_checks_sender_size_and_syntax(string source)
     {
         var client = ClientFor(source);
@@ -55,12 +58,14 @@ public class AlertWebhookTests
     [Theory]
     [InlineData("/webhooks/scom")]
     [InlineData("/webhooks/scom,/webhooks/zabbix", "Zabbix:Url")]
+    [InlineData("/webhooks/scom,/webhooks/grafana", "Grafana:Url")]
+    [InlineData("/webhooks/scom,/webhooks/zabbix,/webhooks/grafana", "Zabbix:Url", "Grafana:Url")]
     public void An_endpoint_exists_only_for_a_source_whose_tools_are_offered(string expected, params string[] configured)
     {
         var builder = WebApplication.CreateBuilder();
         builder.Configuration.Sources.Clear();
         builder.Configuration.AddInMemoryCollection(configured.ToDictionary(key => key, string? (_) => "https://monitoring.contoso.local"));
-        builder.Services.AddZabbix(builder.Configuration);
+        builder.Services.AddZabbix(builder.Configuration).AddGrafana(builder.Configuration);
         builder.Services.AddSingleton<AlertQueue>();
         using var app = builder.Build();
 

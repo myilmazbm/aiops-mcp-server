@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using AiOps.Contracts;
 using AiOps.Mcp.Http;
+using AiOps.Mcp.Tools.Grafana;
 using AiOps.Mcp.Tools.Zabbix;
 using Microsoft.Extensions.Options;
 
@@ -21,6 +22,8 @@ internal static class AlertWebhook
         Map("/webhooks/scom", ScomWebhookHandler.HandleAsync);
         if (app.ServiceProvider.GetRequiredService<IOptions<ZabbixOptions>>().Value.Configured)
             Map("/webhooks/zabbix", ZabbixWebhookHandler.HandleAsync);
+        if (app.ServiceProvider.GetRequiredService<IOptions<GrafanaOptions>>().Value.Configured)
+            Map("/webhooks/grafana", GrafanaWebhookHandler.HandleAsync);
         return paths;
 
         void Map(string path, Delegate handler)
