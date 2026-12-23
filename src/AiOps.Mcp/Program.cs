@@ -9,7 +9,7 @@ using AiOps.Mcp.Tools.Zabbix;
 using Serilog;
 using Serilog.Events;
 
-var useHttp = args.Contains("--http");
+var arguments = HostArguments.Parse(args);
 
 // Absolute log path: as a Windows Service the working directory is System32, so a relative
 // "logs/" would land there (or be denied). Anchor to the install directory instead.
@@ -28,13 +28,13 @@ Log.Logger = new LoggerConfiguration()
 
 try
 {
-    if (useHttp)
+    if (arguments.Http)
     {
         // ContentRoot = install directory so appsettings*.json resolve when started by the
         // Service Control Manager (whose cwd is System32).
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
-            Args = args,
+            Args = arguments.Configuration,
             ContentRootPath = AppContext.BaseDirectory,
         });
         // No-op when launched from a console; under the SCM it performs the service
@@ -105,7 +105,7 @@ try
     }
     else
     {
-        var builder = Host.CreateApplicationBuilder(args);
+        var builder = Host.CreateApplicationBuilder(arguments.Configuration);
         builder.Services.AddSerilog();
         AddCoreServices(builder.Services, builder.Configuration);
         builder.Services
