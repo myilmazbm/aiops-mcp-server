@@ -98,3 +98,13 @@ public sealed class InventoryDatabase(IOptions<InventoryOptions> options, ILogge
         }
     }
 }
+
+internal static class SqlReaderExtensions
+{
+    /// <summary>
+    /// datetime2 arrives with Kind=Unspecified, which the implicit conversion to DateTimeOffset
+    /// would take for local time.
+    /// </summary>
+    public static DateTimeOffset GetUtc(this SqlDataReader reader, int ordinal)
+        => new(DateTime.SpecifyKind(reader.GetDateTime(ordinal), DateTimeKind.Utc));
+}
