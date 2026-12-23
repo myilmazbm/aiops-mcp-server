@@ -23,4 +23,9 @@
     <ProjectReference Include="..\..\src\AiOps.Mcp\AiOps.Mcp.csproj" />
   </ItemGroup>
 
+  <!-- Mounted into the Grafana container by the workflow; copied for the offline checks. -->
+  <ItemGroup>
+    <None Include="Grafana\provisioning\**;Grafana\dashboards\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

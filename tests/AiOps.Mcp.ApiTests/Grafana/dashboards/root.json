@@ -1,0 +1,16 @@
+{
+  "uid": "apitest-root",
+  "title": "Root board",
+  "tags": ["apitest"],
+  "schemaVersion": 39,
+  "panels": [
+    {
+      "id": 1,
+      "title": "Pulse",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "grafana-testdata-datasource", "uid": "testdata" },
+      "targets": [{ "refId": "A", "scenarioId": "csv_metric_values", "stringInput": "1,2,3" }]
+    }
+  ]
+}

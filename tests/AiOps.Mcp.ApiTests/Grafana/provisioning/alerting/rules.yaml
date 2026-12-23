@@ -1,0 +1,310 @@
+# One rule for every state an alert can have. A dollar sign in this file would start an
+# environment variable, so expressions name their input without one.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: apitest
+    folder: API tests
+    interval: 10s
+    rules:
+      - uid: apitest-firing
+        title: Api firing
+        condition: C
+        for: 0s
+        noDataState: NoData
+        execErrState: Error
+        labels:
+          team: apitest
+        dashboardUid: apitest-overview
+        panelId: 1
+        annotations:
+          summary: Too high
+          description: The pulse is above 90
+          runbook_url: https://contoso.local/runbooks/pulse
+          __dashboardUid__: apitest-overview
+          __panelId__: "1"
+        data:
+          - refId: A
+            datasourceUid: testdata
+            relativeTimeRange:
+              from: 600
+              to: 0
+            model:
+              refId: A
+              scenarioId: predictable_pulse
+              labels: instance=srv01
+              pulseWave:
+                timeStep: 60
+                onCount: 1
+                offCount: 1
+                onValue: 95.3
+                offValue: 95.3
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [90]
+      - uid: apitest-silenced
+        title: Api silenced
+        condition: C
+        for: 0s
+        noDataState: NoData
+        execErrState: Error
+        labels:
+          team: apitest
+        data:
+          - refId: A
+            datasourceUid: testdata
+            relativeTimeRange:
+              from: 600
+              to: 0
+            model:
+              refId: A
+              scenarioId: predictable_pulse
+              labels: instance=srv01
+              pulseWave:
+                timeStep: 60
+                onCount: 1
+                offCount: 1
+                onValue: 95.3
+                offValue: 95.3
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [90]
+      - uid: apitest-pending
+        title: Api pending
+        condition: C
+        for: 1h
+        noDataState: NoData
+        execErrState: Error
+        labels:
+          team: apitest
+        data:
+          - refId: A
+            datasourceUid: testdata
+            relativeTimeRange:
+              from: 600
+              to: 0
+            model:
+              refId: A
+              scenarioId: predictable_pulse
+              labels: instance=srv01
+              pulseWave:
+                timeStep: 60
+                onCount: 1
+                offCount: 1
+                onValue: 95.3
+                offValue: 95.3
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [90]
+      - uid: apitest-nodata
+        title: Api nodata
+        condition: C
+        for: 0s
+        noDataState: NoData
+        execErrState: Error
+        labels:
+          team: apitest
+        data:
+          - refId: A
+            datasourceUid: testdata
+            relativeTimeRange:
+              from: 600
+              to: 0
+            model:
+              refId: A
+              scenarioId: no_data_points
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [90]
+      - uid: apitest-nodata-fires
+        title: Api nodata fires
+        condition: C
+        for: 0s
+        noDataState: Alerting
+        execErrState: Error
+        labels:
+          team: apitest
+        data:
+          - refId: A
+            datasourceUid: testdata
+            relativeTimeRange:
+              from: 600
+              to: 0
+            model:
+              refId: A
+              scenarioId: no_data_points
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [90]
+      - uid: apitest-nodata-ok
+        title: Api nodata ok
+        condition: C
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        labels:
+          team: apitest
+        data:
+          - refId: A
+            datasourceUid: testdata
+            relativeTimeRange:
+              from: 600
+              to: 0
+            model:
+              refId: A
+              scenarioId: no_data_points
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [90]
+      - uid: apitest-error
+        title: Api error
+        condition: C
+        for: 0s
+        noDataState: NoData
+        execErrState: Error
+        labels:
+          team: apitest
+        data:
+          - refId: A
+            datasourceUid: testdata
+            relativeTimeRange:
+              from: 600
+              to: 0
+            model:
+              refId: A
+              scenarioId: random_walk_with_error
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [90]
+      - uid: apitest-error-ok
+        title: Api error ok
+        condition: C
+        for: 0s
+        noDataState: NoData
+        execErrState: OK
+        labels:
+          team: apitest
+        data:
+          - refId: A
+            datasourceUid: testdata
+            relativeTimeRange:
+              from: 600
+              to: 0
+            model:
+              refId: A
+              scenarioId: random_walk_with_error
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [90]
