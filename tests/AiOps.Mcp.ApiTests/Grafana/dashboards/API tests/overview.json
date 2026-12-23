@@ -1,0 +1,174 @@
+{
+  "uid": "apitest-overview",
+  "title": "Orders database overview",
+  "tags": ["apitest"],
+  "schemaVersion": 39,
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "job",
+        "type": "custom",
+        "query": "prometheus,other",
+        "current": { "text": "prometheus", "value": "prometheus" },
+        "options": [
+          { "selected": true, "text": "prometheus", "value": "prometheus" },
+          { "selected": false, "text": "other", "value": "other" }
+        ]
+      },
+      {
+        "name": "instance",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "query": { "query": "label_values(up, instance)", "refId": "Instances" },
+        "multi": true,
+        "includeAll": true,
+        "refresh": 1,
+        "current": { "text": ["localhost:9090"], "value": ["localhost:9090"] },
+        "options": []
+      },
+      {
+        "name": "window",
+        "type": "textbox",
+        "query": "5m",
+        "current": { "text": "5m", "value": "5m" },
+        "options": [{ "selected": true, "text": "5m", "value": "5m" }]
+      },
+      {
+        "name": "source",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": { "text": "Prometheus", "value": "prometheus" },
+        "options": []
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Pulse",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 0 },
+      "datasource": { "type": "grafana-testdata-datasource", "uid": "testdata" },
+      "fieldConfig": { "defaults": { "unit": "percent" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "scenarioId": "predictable_pulse",
+          "labels": "instance=srv01",
+          "pulseWave": { "timeStep": 60, "onCount": 3, "onValue": 10, "offCount": 3, "offValue": 20 }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "One of two fails",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 0 },
+      "datasource": { "type": "grafana-testdata-datasource", "uid": "testdata" },
+      "targets": [
+        { "refId": "A", "scenarioId": "csv_metric_values", "stringInput": "1,2,3" },
+        { "refId": "B", "scenarioId": "random_walk_with_error" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Empty",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 0 },
+      "datasource": { "type": "grafana-testdata-datasource", "uid": "testdata" },
+      "targets": [{ "refId": "A", "scenarioId": "no_data_points" }]
+    },
+    {
+      "id": 4,
+      "title": "List",
+      "type": "table",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 8 },
+      "datasource": { "type": "grafana-testdata-datasource", "uid": "testdata" },
+      "targets": [{ "refId": "A", "scenarioId": "csv_content", "csvContent": "name,free\nsrv1,10\nsrv2,20" }]
+    },
+    {
+      "id": 5,
+      "title": "Expression",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
+      "datasource": { "type": "grafana-testdata-datasource", "uid": "testdata" },
+      "targets": [
+        { "refId": "A", "scenarioId": "csv_metric_values", "stringInput": "10,20", "hide": true },
+        {
+          "refId": "B",
+          "datasource": { "type": "__expr__", "uid": "__expr__" },
+          "type": "reduce",
+          "expression": "A",
+          "reducer": "max"
+        },
+        {
+          "refId": "C",
+          "datasource": { "type": "__expr__", "uid": "__expr__" },
+          "type": "math",
+          "expression": "$B * 2"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Gap",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 8 },
+      "datasource": { "type": "grafana-testdata-datasource", "uid": "testdata" },
+      "targets": [{ "refId": "A", "scenarioId": "csv_metric_values", "stringInput": "1,null,3" }]
+    },
+    {
+      "id": 7,
+      "title": "Details",
+      "type": "row",
+      "collapsed": true,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 16 },
+      "panels": [
+        {
+          "id": 8,
+          "title": "Up",
+          "type": "timeseries",
+          "gridPos": { "h": 8, "w": 24, "x": 0, "y": 17 },
+          "datasource": { "type": "prometheus", "uid": "$source" },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "up{job=\"$job\",instance=~\"$instance\"}",
+              "legendFormat": "{{instance}}",
+              "range": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Rate",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 17 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "refId": "A", "expr": "rate(prometheus_http_requests_total[$window])", "range": true }]
+    },
+    {
+      "id": 10,
+      "title": "Broken",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 17 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "refId": "A", "expr": "sum(", "range": true }]
+    },
+    {
+      "id": 11,
+      "title": "Notes",
+      "type": "text",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 17 },
+      "options": { "mode": "markdown", "content": "Nothing to query" }
+    },
+    {
+      "id": 12,
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 25 },
+      "libraryPanel": { "uid": "apitest-library", "name": "Shared numbers" }
+    }
+  ]
+}

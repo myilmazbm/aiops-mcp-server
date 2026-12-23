@@ -53,6 +53,8 @@ public static class ZabbixTools
     [
         (1, "closed"), (2, "acknowledged"), (4, "commented"), (8, "severity changed"), (16, "unacknowledged"),
         (32, "suppressed"), (64, "unsuppressed"), (128, "ranked as cause"), (256, "ranked as symptom"),
+        // Written by the server itself since 8.0, without a user.
+        (512, "suppressed by maintenance"), (1024, "unsuppressed by maintenance"), (2048, "changed by event processing"),
     ];
 
     [McpServerTool(Name = "get_zabbix_problems", ReadOnly = true)]
