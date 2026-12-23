@@ -87,12 +87,17 @@ to fix one.
 `tests/AiOps.Mcp.LabTests` runs against real servers and is skipped unless its
 `AIOPS_*` environment variables are set; it never runs in CI.
 
+`tests/AiOps.Mcp.ApiTests` runs the Zabbix and Grafana tools against the official container
+images of several versions, in `.github/workflows/monitoring-apis.yml` only. It creates users,
+silences and problems, so it refuses any address but loopback; without its `AIOPS_*` variables
+the tests that need a server are skipped.
+
 | Path | Contents |
 |---|---|
 | `src/AiOps.Mcp` | MCP host, tools, session pool, inventory collection |
 | `src/AiOps.Contracts` | Tool input/output contracts |
 | `deploy/` | JEA role and session configuration, Linux role, SCCM baseline scripts, installer, SQL |
-| `tests/` | Unit tests and lab integration tests |
+| `tests/` | Unit tests, Zabbix and Grafana API tests, lab integration tests |
 
 ## Security notes
 
