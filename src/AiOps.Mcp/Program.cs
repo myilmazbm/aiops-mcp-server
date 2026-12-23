@@ -22,7 +22,9 @@ Log.Logger = new LoggerConfiguration()
     .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
     .Enrich.FromLogContext()
     .WriteTo.Console(new SingleEntryFormatter(), standardErrorFromLevel: LogEventLevel.Verbose)
-    .WriteTo.File(new SingleEntryFormatter(), logPath, rollingInterval: RollingInterval.Day, retainedFileCountLimit: 14)
+    // By size as well: at its limit of 1 GB the sink would otherwise stop writing until midnight without a
+    // word, and whoever may post to the webhooks can get it there.
+    .WriteTo.File(new SingleEntryFormatter(), logPath, rollingInterval: RollingInterval.Day, rollOnFileSizeLimit: true, retainedFileCountLimit: 14)
     .CreateLogger();
 
 try
