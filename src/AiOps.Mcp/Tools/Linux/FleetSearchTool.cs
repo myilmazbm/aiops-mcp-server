@@ -101,7 +101,7 @@ public static class FleetSearchTool
         }
 
         if (literal is null && similar is null)
-            throw new McpException($"search_inventory found nothing out. {string.Join(' ', notes)}");
+            throw new McpException($"search_inventory could not search. {string.Join(' ', notes)}");
 
         logger.LogInformation(
             "search_inventory queryLength={QueryLength} literal={LiteralCount} similar={SimilarCount} took {ElapsedMs} ms",

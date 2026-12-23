@@ -22,7 +22,7 @@ User / SCOM alert → LLM → MCP server (this repo) → JEA over WinRM → Wind
 | `get_events` | Windows event logs, filtered on the target with `Get-WinEvent -FilterXml` |
 | `get_counters` | Performance counters as min/max/avg/last, locale-independent |
 | `get_inventory` | Services, software, listening ports, GPOs, hotfixes, certificates, scheduled tasks |
-| `search_inventory` | Semantic search across the fleet's inventory snapshots (optional: Qdrant + embeddings) |
+| `search_inventory` | Semantic search across the fleet's inventory snapshots (optional: Qdrant + embeddings). With Linux servers configured it covers them too, and finds a quoted name such as `"openssl 1.1.1"` literally in the stored snapshots |
 | `run_readonly` | One allow-listed cmdlet on a server's JEA endpoint |
 | `get_scom_*` (7 tools) | Alerts, health, performance history, discovered inventory, alert root cause, monitor state changes and the health of monitoring itself, read from System Center Operations Manager (optional) |
 | `get_linux_*` (4 tools) | Linux servers: journal search, CPU/memory/disk and top processes, inventory (services, packages, ports, disks, network, timers) (optional) |
