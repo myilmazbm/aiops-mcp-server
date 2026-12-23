@@ -28,12 +28,12 @@ public sealed class LinuxInventorySweep(
     {
         if (_options.Problem() is { } problem)
         {
-            logger.LogError("Linux inventory sweep skipped: {Problem}", problem);
+            logger.LogError("Linux sweep skipped: {Problem}", problem);
             return;
         }
 
         var servers = _options.Servers.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        logger.LogInformation("Linux inventory sweep starting for {ServerCount} servers", servers.Count);
+        logger.LogInformation("Linux sweep starting for {ServerCount} servers", servers.Count);
 
         var outcomes = await FanOut.RunAsync(
             servers, _options.MaxConcurrency, server => SweepAsync(server, cancellationToken), cancellationToken).ConfigureAwait(false);
@@ -41,7 +41,7 @@ public sealed class LinuxInventorySweep(
 
         int Count(Outcome outcome) => outcomes.Count(o => o == outcome);
         logger.LogInformation(
-            "Linux inventory sweep finished: {Stored} stored ({Incomplete} incomplete), {Skipped} unreachable, {Failed} failed, {Removed} removed",
+            "Linux sweep finished: {Stored} stored ({Incomplete} incomplete), {Skipped} unreachable, {Failed} failed, {Removed} removed",
             Count(Outcome.Complete) + Count(Outcome.Incomplete), Count(Outcome.Incomplete), Count(Outcome.Unreachable), Count(Outcome.Failed), removed);
     }
 

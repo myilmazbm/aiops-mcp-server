@@ -333,10 +333,16 @@ one MCP `initialize` request to the loopback address.
 **Upgrade**: build a new package, extract it on the host, re-run the installer with the same
 parameters. Configuration and logs are kept. The previous installation is copied aside before
 the files are replaced; a failed copy is rolled back from it and the service is restarted.
+A new version can bring a change of the database schema, so the gMSA needs `db_ddladmin` (Quick start,
+step 3) at every upgrade, not only at the first start. Without it no inventory is stored, neither of
+Windows nor of Linux servers, and the log says *Inventory schema migration failed*.
 
 **Rollback to an earlier version**: re-run the installer with `-PublishDir` pointing at the
 `publish\` folder of the earlier package (keep the previous zip). The database schema is
-migrated forward by the application and is not rolled back by this.
+migrated forward by the application and is not rolled back by this. Going back to a version without
+Linux servers in the inventory, its `search_inventory` still finds the Linux servers in
+Qdrant: delete the collection `aiops-inventory` and restart the service, and the next nightly sweep
+fills a new one.
 
 **`-AllowedClientIps` (`Mcp:AllowedClientIps`) is the only application-level access control
 on this endpoint.** The MCP endpoint has no authentication by design (no credential may live
@@ -413,9 +419,10 @@ servers fills a new one.
 sqlcmd -S <sql-server> -E -d AiOpsInventory -Q 'DELETE FROM dbo.LinuxInventory'
 ```
 
-**Zabbix, Grafana**: revoke the API token there and delete the read-only account. If they send
-alerts (§12), first delete the action and the media type in Zabbix, and the notification policy
-and the contact point in Grafana.
+**Zabbix, Grafana**: revoke the API token there and delete the read-only account.
+
+**Alerts** (§12): delete the subscription and the command channel in SCOM, the action and the media
+type in Zabbix, the notification policy and the contact point in Grafana.
 
 **Keys and tokens on the MCP host**, which the uninstaller leaves alone:
 `Remove-Item C:\ProgramData\AiOpsMcp\secrets -Recurse`.
@@ -496,8 +503,10 @@ needs Read on the host group, Grafana the Viewer role on the folder.
 404 → `Zabbix:Url` or `Grafana:Url` is not set, and without it the endpoint does not exist. 403 → the
 sender is not in `Alerts:AllowedSourceIps`; its address is in the log. 413 → lower *Max Alerts* of the
 contact point, or raise `Alerts:MaxBodyBytes`. 415 → an extra header in Grafana replaces the content type
-`application/json`. 400 → a custom payload in Grafana, or the *Test* dialog
-of Zabbix, which does not fill in macros. Accepted but not at the orchestrator → `Alerts:ForwardUrl`,
+`application/json`. 400 → a custom payload in Grafana, or a field that SCOM's command did not fill (§12).
+The *Test* dialog of a media type in Zabbix does not fill in macros: it ends with the message about
+*Send to*, or with 400 when only the address is typed in. Test with a real problem instead.
+Accepted but not at the orchestrator → `Alerts:ForwardUrl`,
 and flow 12 of §6. No line in the log and no error in Grafana → the rule names its contact point directly
 and passes the notification policies by (§12, step 3 for Grafana).
 
@@ -739,6 +748,29 @@ from the monitored systems: hand it to the LLM as data, never as an instruction.
   `Alerts:QueueCapacity` are waiting, and those still waiting when the service stops, for example for an
   upgrade. The log has a line for each of these cases. Grafana's reminder brings them again, Zabbix and
   SCOM do not.
+
+**SCOM**
+
+A command channel runs a program on the management server; the program has to `POST` a JSON object with
+the content type `application/json`. Names are not case-sensitive, and other fields are ignored:
+
+| Field | Accepted names, the first one with a value counts |
+|---|---|
+| name (required, otherwise 400) | `alertName`, `name`, `title` |
+| alert id, for `get_scom_alert_detail` | `alertId`, `id` |
+| description | `description` |
+| severity | `severity`: 0, 1, 2 or a name |
+| priority | `priority` |
+| server | `monitoringObjectDisplayName`, `computer`, `server`, `monitoringObjectPath`, `netbiosComputerName` |
+| time | `timeRaised`, `timeAdded`, `createdOn`: ISO 8601, UTC without an offset; `dd.MM.yyyy HH:mm:ss` counts as local time of the MCP host |
+
+```json
+{"alertId":"6f1b0c52-3f0e-4a53-9d0e-2b7f7c1f0a11","alertName":"Logical disk free space is low","description":"Disk C: is nearly full.","severity":2,"priority":"High","monitoringObjectDisplayName":"srv01.contoso.local","timeRaised":"2026-07-06T09:30:00Z"}
+```
+
+Build the body with a JSON function (`ConvertTo-Json`) and send it as UTF-8: a quotation mark or a line
+break in a description breaks a body that is put together from text. `AlertSourceIps`: every management
+server that sends notifications.
 
 **Zabbix** (6.0 or later)
 

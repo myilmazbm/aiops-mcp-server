@@ -32,7 +32,7 @@ zabbix_export:
             response;
 
         if (!/^https?:\/\//.test(url)) {
-            throw 'The "Send to" field of the user media must hold the address of the webhook.';
+            throw 'The "Send to" field of the user media must hold the address of the webhook. The Test dialog does not fill it in.';
         }
         delete params.url;
 

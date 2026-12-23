@@ -356,7 +356,7 @@ if ($ScomServer) {
 # ---- semantic search (optional) ---------------------------------------------------------------
 
 if ([bool]$EmbeddingEndpoint -ne [bool]$QdrantEndpoint) {
-    Write-Check WARN 'search_inventory' 'only one of -EmbeddingEndpoint / -QdrantEndpoint was given; the tool needs both and stays disabled'
+    Write-Check WARN 'search_inventory' 'only one of -EmbeddingEndpoint / -QdrantEndpoint was given; the semantic search needs both and stays off'
 }
 if ($EmbeddingEndpoint) { Test-HttpEndpoint -Name 'Embedding endpoint' -Url $EmbeddingEndpoint }
 if ($QdrantEndpoint)    { Test-HttpEndpoint -Name 'Qdrant endpoint' -Url $QdrantEndpoint }

@@ -89,6 +89,26 @@ public class ScomForwardingContractTests
         => Assert.Equal(expectedAnswer, (await PostAsync(request)).Answer);
 
     [Fact]
+    public async Task The_example_in_the_documentation_fills_every_field()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "deploy", "README.md")))
+            dir = dir.Parent;
+        var example = File.ReadLines(Path.Combine(dir!.FullName, "deploy", "README.md"))
+            .Single(line => line.StartsWith('{') && line.Contains("\"alertName\"", StringComparison.Ordinal));
+
+        var (answer, queue) = await PostAsync(example);
+        var alert = await queue.ReadAllAsync(Timeout).FirstAsync();
+
+        Assert.StartsWith("202 ", answer);
+        Assert.Equal(
+            ("Logical disk free space is low", "Disk C: is nearly full.", "Error", "High", "srv01.contoso.local"),
+            (alert.Name, alert.Description, alert.Severity, alert.Priority, alert.Server));
+        Assert.Equal(new DateTimeOffset(2026, 7, 6, 9, 30, 0, TimeSpan.Zero), alert.TimeRaised);
+        Assert.Contains(alert.AlertId, example);
+    }
+
+    [Fact]
     public async Task The_same_scom_alert_is_queued_every_time()
     {
         var queue = new AlertQueue(_options, NullLogger<AlertQueue>.Instance);
