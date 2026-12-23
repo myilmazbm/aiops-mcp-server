@@ -479,9 +479,11 @@ needs Read on the host group, Grafana the Viewer role on the folder.
 *Reports → Action log*, Grafana next to the contact point. The log of the service has the other side.
 404 → `Zabbix:Url` or `Grafana:Url` is not set, and without it the endpoint does not exist. 403 → the
 sender is not in `Alerts:AllowedSourceIps`; its address is in the log. 413 → lower *Max Alerts* of the
-contact point, or raise `Alerts:MaxBodyBytes`. 400 → a custom payload in Grafana, or the *Test* dialog
+contact point, or raise `Alerts:MaxBodyBytes`. 415 → an extra header in Grafana replaces the content type
+`application/json`. 400 → a custom payload in Grafana, or the *Test* dialog
 of Zabbix, which does not fill in macros. Accepted but not at the orchestrator → `Alerts:ForwardUrl`,
-and flow 12 of §6.
+and flow 12 of §6. No line in the log and no error in Grafana → the rule names its contact point directly
+and passes the notification policies by (§12, step 3 for Grafana).
 
 ## 9. Clients
 
@@ -649,7 +651,7 @@ repository). Set that URL in `appsettings.Production.json`. Nothing is stored: t
 The endpoints have no authentication: list the senders in `AlertSourceIps` and run steps 6 and 7 of
 the quick start again. The parameter replaces the list, so name all of them each time.
 
-**What the orchestrator receives**, one `POST` per alert:
+**What the orchestrator receives**, one alert per `POST`:
 
 | Field | SCOM | Zabbix | Grafana |
 |---|---|---|---|
@@ -673,6 +675,11 @@ the quick start again. The parameter replaces the list, so name all of them each
 {"alertId":"c6eadffa33fcdf37-1783330200","name":"High memory usage","description":"Memory is nearly exhausted","severity":"Error","priority":"critical","server":"lnx01.contoso.local","timeRaised":"2026-07-06T09:30:00+00:00","receivedAt":"2026-07-06T09:30:31+00:00","source":"grafana","labels":{"alertname":"High memory usage","instance":"lnx01.contoso.local:9100","severity":"critical"},"dashboardUid":"rYdddlPWk","panelId":"77"}
 ```
 
+**It must answer with 2xx within 15 seconds**, so before the diagnosis starts. Without that answer the
+alert is sent again, by default three times in all (`Alerts:ForwardAttempts`), and the alerts behind it
+wait. The same alert can therefore arrive more than once. Recognise it by `source`, `alertId`, `name`
+and `server` together: whoever may post to the webhooks can make up an id.
+
 The orchestrator must know `source` before you connect Zabbix or Grafana. The text of an alert comes
 from the monitored systems: hand it to the LLM as data, never as an instruction.
 
@@ -681,13 +688,15 @@ from the monitored systems: hand it to the LLM as data, never as an instruction.
 - Recoveries, and in Zabbix updates of a problem (acknowledged, commented, closed). The tools show the
   current state.
 - Repeats. Grafana sends all alerts of a group again when one of them changes, and as a
-  reminder (every four hours by default); each occurrence is forwarded once. SCOM alerts are forwarded
-  as they come. After a restart of the service, alerts that are sent again are forwarded once
-  more.
-- More than 50 new alerts of one Grafana notification. The rest follows when Grafana sends the group
-  again, at the latest with the reminder; the log has a warning.
-- Alerts the orchestrator did not take after all attempts (`Alerts:ForwardAttempts`), and the oldest ones
-  when more than `Alerts:QueueCapacity` are waiting. Grafana's reminder brings them again, Zabbix and
+  reminder (every four hours by default); each occurrence is accepted once. SCOM alerts are forwarded
+  as they come. A restarted service no longer knows what it accepted, so an alert that is sent again is
+  then forwarded again.
+- More than 50 new alerts of one Grafana notification, and new ones from Grafana while half of
+  `Alerts:QueueCapacity` is waiting: a burst must not push out the alerts of SCOM and Zabbix. The rest
+  follows when Grafana sends the group again, at the latest with the reminder; the log has a warning.
+- Alerts the orchestrator did not confirm in any attempt, the oldest ones when more than
+  `Alerts:QueueCapacity` are waiting, and those still waiting when the service stops, for example for an
+  upgrade. The log has a line for each of these cases. Grafana's reminder brings them again, Zabbix and
   SCOM do not.
 
 **Zabbix** (6.0 or later)
@@ -710,6 +719,9 @@ from the monitored systems: hand it to the LLM as data, never as an instruction.
 3. *Notification policies*: a new child policy for what is worth a diagnosis, such as
    `severity = critical`, with this contact point. Place it first and enable *Continue matching
    subsequent sibling nodes*, or your other notifications for these alerts stop.
+   Policies only see rules that use them. Since Grafana 11 a new rule names its contact point directly
+   unless you choose *Use notification policy* (newer versions: *Advanced options*). Change such a rule,
+   or add the webhook as a further integration to the contact point it names.
 4. `AlertSourceIps`: every Grafana instance.
 5. *Test* on the contact point sends an alert named `TestAlert`, which is forwarded like a real one.
 

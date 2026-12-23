@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using AiOps.Contracts;
 using AiOps.Mcp.Alerts;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using NSubstitute;
@@ -24,6 +25,19 @@ public class AlertForwarderServiceTests
         }
     }
 
+    /// <summary>Takes the alert and starts to work on it instead of answering.</summary>
+    private sealed class SilentHandler : HttpMessageHandler
+    {
+        public int Calls;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Calls);
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new InvalidOperationException("unreachable");
+        }
+    }
+
     private static MonitoringAlert Alert(string id = "a1") => new()
     {
         AlertId = id,
@@ -32,7 +46,10 @@ public class AlertForwarderServiceTests
         ReceivedAt = DateTimeOffset.UtcNow,
     };
 
-    private (AlertForwarderService Service, AlertQueue Queue) CreateService(HttpMessageHandler handler, int retryDelayMs = 0)
+    private readonly LogCapture _log = new();
+
+    private (AlertForwarderService Service, AlertQueue Queue) CreateService(
+        HttpMessageHandler handler, int retryDelayMs = 0, TimeSpan? timeout = null)
     {
         var options = Options.Create(new AlertsOptions
         {
@@ -41,10 +58,13 @@ public class AlertForwarderServiceTests
             ForwardRetryDelayMs = retryDelayMs,
         });
         var factory = Substitute.For<IHttpClientFactory>();
-        factory.CreateClient(Arg.Any<string>()).Returns(_ => new HttpClient(handler, disposeHandler: false));
+        factory.CreateClient(Arg.Any<string>()).Returns(_ => new HttpClient(handler, disposeHandler: false)
+        {
+            Timeout = timeout ?? AlertForwarderService.AnswerTimeout,
+        });
 
         var queue = new AlertQueue(options, NullLogger<AlertQueue>.Instance);
-        var service = new AlertForwarderService(queue, factory, options, NullLogger<AlertForwarderService>.Instance);
+        var service = new AlertForwarderService(queue, factory, options, _log.CreateLogger<AlertForwarderService>());
         return (service, queue);
     }
 
@@ -114,6 +134,54 @@ public class AlertForwarderServiceTests
 
         Assert.False(forwarded);
         Assert.Equal(3, handler.Bodies.Count);
+    }
+
+    [Fact]
+    public async Task An_orchestrator_that_answers_too_late_gets_the_alert_again()
+    {
+        var handler = new SilentHandler();
+        var (service, _) = CreateService(handler, timeout: TimeSpan.FromMilliseconds(50));
+
+        Assert.False(await service.TryForwardAsync(Alert(), CancellationToken.None));
+
+        Assert.Equal(3, handler.Calls);
+        Assert.Equal(3, _log.Lines.Count);
+        Assert.All(_log.Lines, l => Assert.Contains("the orchestrator may have received it", l));
+    }
+
+    [Fact]
+    public async Task Alerts_lost_when_the_service_stops_are_counted_in_the_log()
+    {
+        var handler = new SilentHandler();
+        var (service, queue) = CreateService(handler);
+        for (var i = 0; i < 5; i++)
+            queue.Enqueue(Alert($"{i}"));
+
+        await service.StartAsync(CancellationToken.None);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (Volatile.Read(ref handler.Calls) == 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+        await service.StopAsync(CancellationToken.None);
+
+        Assert.StartsWith("Service stops with 5 accepted alerts", Assert.Single(_log.Lines));
+    }
+
+    [Fact]
+    public async Task Nothing_is_reported_lost_when_everything_was_delivered()
+    {
+        var handler = new SequenceHandler(HttpStatusCode.OK);
+        var (service, queue) = CreateService(handler);
+        queue.Enqueue(Alert());
+
+        await service.StartAsync(CancellationToken.None);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (handler.Bodies.Count == 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+        await Task.Delay(200); // the answer is still to be read
+        await service.StopAsync(CancellationToken.None);
+
+        Assert.Single(handler.Bodies);
+        Assert.Empty(_log.Lines);
     }
 
     [Fact]

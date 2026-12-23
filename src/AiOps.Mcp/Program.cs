@@ -51,7 +51,7 @@ try
             builder.Configuration.GetSection(AiOps.Mcp.Alerts.AlertsOptions.SectionName));
         builder.Services.AddSingleton<AiOps.Mcp.Alerts.AlertQueue>();
         builder.Services.AddHttpClient(AiOps.Mcp.Alerts.AlertForwarderService.HttpClientName,
-            client => client.Timeout = TimeSpan.FromSeconds(15));
+            client => client.Timeout = AiOps.Mcp.Alerts.AlertForwarderService.AnswerTimeout);
         builder.Services.AddHostedService<AiOps.Mcp.Alerts.AlertForwarderService>();
 
         builder.Services.Configure<AiOps.Mcp.Http.McpEndpointOptions>(

@@ -18,6 +18,9 @@ public sealed class AlertForwarderService(
 {
     public const string HttpClientName = "alert-forwarder";
 
+    /// <summary>Part of the contract with the orchestrator, see deploy/README.md section 12.</summary>
+    public static readonly TimeSpan AnswerTimeout = TimeSpan.FromSeconds(15);
+
     private readonly AlertsOptions _options = options.Value;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -31,15 +34,28 @@ public sealed class AlertForwarderService(
             return;
         }
 
-        await foreach (var alert in queue.ReadAllAsync(stoppingToken).ConfigureAwait(false))
+        var inHand = 0;
+        try
         {
-            var forwarded = await TryForwardAsync(alert, stoppingToken).ConfigureAwait(false);
-            if (!forwarded)
+            await foreach (var alert in queue.ReadAllAsync(stoppingToken).ConfigureAwait(false))
             {
-                queue.Forget(alert);
-                logger.LogError("Alert {AlertId} ({Name}) dropped after {Attempts} forward attempts",
-                    alert.AlertId, alert.Name, _options.ForwardAttempts);
+                inHand = 1;
+                if (!await TryForwardAsync(alert, stoppingToken).ConfigureAwait(false))
+                {
+                    queue.Forget(alert);
+                    logger.LogError("Alert {AlertId} ({Name}) from {Source} given up: the orchestrator did not confirm it in {Attempts} attempts",
+                        alert.AlertId, alert.Name, alert.Source ?? "scom", _options.ForwardAttempts);
+                }
+
+                inHand = 0;
             }
+        }
+        finally
+        {
+            // Only reached when the service stops, and the queue does not outlive it.
+            var lost = inHand + queue.WaitingCount;
+            if (lost > 0)
+                logger.LogWarning("Service stops with {Count} accepted alerts that the orchestrator has not confirmed; they are not kept", lost);
         }
     }
 
@@ -62,6 +78,12 @@ public sealed class AlertForwarderService(
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
+            }
+            catch (OperationCanceledException)
+            {
+                logger.LogWarning(
+                    "Forwarding alert {AlertId} attempt {Attempt}: no answer within {Seconds} s; the orchestrator may have received it",
+                    alert.AlertId, attempt, AnswerTimeout.TotalSeconds);
             }
             catch (Exception ex)
             {
