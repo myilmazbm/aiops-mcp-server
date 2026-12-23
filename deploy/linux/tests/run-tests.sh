@@ -422,6 +422,10 @@ if [[ $(uname -s) == Linux ]]; then
     equal "real tools: complete answer of $request" "${answer##*$'\n'}" .
     has_not "real tools: known options only in $request" "$answer" 'unrecognized option'
     has_not "real tools: known options only in $request" "$answer" 'invalid option'
+    has_not "real tools: known options only in $request" "$answer" 'unexpected argument' # uutils
+    # systemctl and journalctl have nobody to ask in a container without systemd as process 1.
+    equal "real tools: no problem in $request" "$(awk '/^#/ { name = $0 }
+      /^!/ && name !~ /^#(entries|services|timers|failed_units)/ && !/is not installed|Permission denied/ { print name, $0 }' <<<"$answer")" ''
   done
   ask 'v1 metrics' "$role"
   # A process whose name imitates the answer format and contains a parenthesis and a newline.
