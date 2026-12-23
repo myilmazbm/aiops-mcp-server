@@ -11,6 +11,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 root=$work/root
 config=$root/etc/ssh/sshd_config
+vendor=$root/usr/etc/ssh/sshd_config
 passed=0 failed=0
 check() { # check NAME COMMAND...
   if "${@:2}"; then passed=$(( passed + 1 )); else failed=$(( failed + 1 )); printf 'FAIL %s\n' "$1"; printf '%s\n' "$output" | sed 's/^/     /'; fi
@@ -21,7 +22,7 @@ lacks() { ! contains "$@"; }
 mkdir -p "$work/bin" "$work/scripts"
 for script in install-aiops-reader.sh uninstall-aiops-reader.sh; do
   sed -E -e "s|^PATH=.*|PATH='$work/broken:$work/bin:/usr/sbin:/usr/bin:/sbin:/bin'|" -e "s#(^|[ '\"=(*])/(etc|opt|run)/#\1$root/\2/#g" \
-    -e 's/^\(\( EUID == 0 \)\) .*//' "$here/$script" >"$work/scripts/$script"
+    -e "s#/usr/etc/#$root/usr/etc/#g" -e 's/^\(\( EUID == 0 \)\) .*//' "$here/$script" >"$work/scripts/$script"
 done
 printf '#!/bin/bash\necho "aiops-reader 1"\n' >"$work/scripts/aiops-reader"
 printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample comment\n' >"$work/key.pub"
@@ -38,7 +39,7 @@ STUB
 # Enough of sshd: unknown keywords, and the first matching block wins.
 stub sshd <<STUB
 unknown=\$(cat "$work/unknown")
-cat "$root"/etc/ssh/sshd_config.d/*.conf "$config" 2>/dev/null >"$work/all"
+cat "$root"/etc/ssh/sshd_config.d/*.conf "$config" "$vendor" 2>/dev/null >"$work/all"
 [[ -n \$unknown ]] && { [[ \$* == *"\$unknown"* ]] || grep -q "\$unknown" "$work/all"; } && exit 255
 [[ \$1 == -T ]] || exit 0
 address=\${3#*,addr=}
@@ -173,6 +174,55 @@ check 'drop-in: a failed removal leaves the block' cmp -s "$work/dropin" "$dropi
 uninstall_role
 check 'drop-in: uninstall' test "$code" = 0 -a ! -e "$dropin"
 check 'drop-in: nothing is left over' no_leftovers
+
+# As Red Hat ships it.
+fresh
+mkdir "${dropin%/*}"
+chmod 0700 "${dropin%/*}" 2>/dev/null # not everywhere on Windows
+mode=$(stat -c %a "${dropin%/*}")
+{ echo "Include $root/etc/ssh/sshd_config.d/*.conf"; cat "$work/before"; } >"$config"
+install_role "${key[@]}"
+check 'drop-in: installs into an existing directory' test "$code" = 0 -a -f "$dropin"
+check 'drop-in: the directory keeps its mode' test "$(stat -c %a "${dropin%/*}")" = "$mode"
+
+# SUSE 16 has no sshd_config in /etc/ssh until somebody puts one there.
+fresh
+mkdir -p "${vendor%/*}/sshd_config.d"
+{ echo "Include $root/etc/ssh/sshd_config.d/*.conf"; cat "$config"; } >"$vendor"
+rm "$config"
+cp "$vendor" "$work/before"
+# As on a system whose /usr is read-only.
+for tool in mktemp cp mv; do
+  printf '#!/bin/bash\n[[ ${*: -1} != "%s"/usr/* ]] || { echo "Read-only file system" >&2; exit 1; }\nexec /usr/bin/%s "$@"\n' \
+    "$root" "$tool" >"$work/broken/$tool"
+  chmod +x "$work/broken/$tool"
+done
+echo PermitTunnel >"$work/unknown"
+install_role "${key[@]}"
+check 'SUSE 16, sshd rejects the block: the previous configuration is back' test "$code" = 1 -a ! -e "$dropin" -a "${output/was put back/}" != "$output"
+: >"$work/unknown"
+install_role "${key[@]}"
+check 'SUSE 16: installs' test "$code" = 0
+check 'SUSE 16: the block is there' contains 'Match User aiops-reader' "$dropin"
+check 'SUSE 16: the file of the package is unchanged' cmp -s "$work/before" "$vendor"
+check 'SUSE 16: no file that would take its place' test ! -e "$config"
+echo PermitRootLogin >"$work/unknown"
+uninstall_role
+check 'SUSE 16: a failed removal leaves the block' test "$code" = 1 -a -f "$dropin" -a "${output/was put back/}" != "$output"
+: >"$work/unknown"
+uninstall_role
+check 'SUSE 16: uninstall' test "$code" = 0 -a ! -e "$dropin"
+check 'SUSE 16: the file of the package is still unchanged' cmp -s "$work/before" "$vendor"
+check 'SUSE 16: nothing is left over' no_leftovers
+printf '%s\n' "${other[@]}" >"${vendor%/*}/sshd_config.d/50-other.conf"
+install_role "${key[@]}"
+check 'SUSE 16: an address-dependent block of a package is seen' test "$code" = 1
+rm "${vendor%/*}/sshd_config.d/50-other.conf"
+sed -i 1d "$vendor"
+cp "$vendor" "$work/before"
+install_role "${key[@]}"
+check 'SUSE 16: no block in the file of the package' cmp -s "$work/before" "$vendor"
+check 'SUSE 16: says what to do instead' test "$code" = 1 -a "${output/copy it to/}" != "$output"
 
 echo "$passed passed, $failed failed"
 (( failed == 0 ))
