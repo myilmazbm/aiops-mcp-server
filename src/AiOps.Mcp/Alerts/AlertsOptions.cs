@@ -10,7 +10,7 @@ public sealed class AlertsOptions
     /// </summary>
     public string? ForwardUrl { get; set; }
 
-    /// <summary>In-memory only — no alert is persisted (architecture invariant).</summary>
+    /// <summary>In-memory only — no alert is persisted (architecture invariant). Grafana gets half of it.</summary>
     public int QueueCapacity { get; set; } = 1000;
 
     /// <summary>

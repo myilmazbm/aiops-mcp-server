@@ -35,13 +35,16 @@ internal static class AlertWebhook
 
     /// <summary>
     /// Runs <paramref name="accept"/> on the parsed body. Its error text goes to the sender and to
-    /// the log, so it must never quote the body.
+    /// the log, so it must never quote the body. <paramref name="jsonOnly"/> keeps out web pages that
+    /// post through the browser of somebody whose address is allowed: a browser sends text without
+    /// asking, but for JSON it needs a permission this server does not give.
     /// </summary>
     public static async Task<IResult> HandleAsync(
         HttpContext context,
         AlertsOptions options,
         ILoggerFactory loggerFactory,
         string source,
+        bool jsonOnly,
         Func<JsonElement, ILogger, string, (IResult? Result, string? Error)> accept)
     {
         var logger = loggerFactory.CreateLogger("AiOps.Mcp.Alerts.Webhook");
@@ -52,6 +55,12 @@ internal static class AlertWebhook
         {
             logger.LogWarning("Rejected {Source} webhook from disallowed source {RemoteIp}", source, sender);
             return Results.StatusCode(StatusCodes.Status403Forbidden);
+        }
+
+        if (jsonOnly && !context.Request.HasJsonContentType())
+        {
+            logger.LogWarning("Rejected {Source} webhook from {RemoteIp}: Content-Type is not application/json", source, sender);
+            return Results.StatusCode(StatusCodes.Status415UnsupportedMediaType);
         }
 
         var body = context.Request.ContentLength > options.MaxBodyBytes

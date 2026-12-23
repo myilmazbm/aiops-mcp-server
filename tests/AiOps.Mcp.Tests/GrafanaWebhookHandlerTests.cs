@@ -240,6 +240,49 @@ public class GrafanaWebhookHandlerTests
         Assert.Equal(10, queued.Count);
     }
 
+    [Fact]
+    public async Task An_alert_the_orchestrator_has_is_no_outstanding_one()
+    {
+        var known = Enumerable.Range(0, 10).Select(i => $"old{i}").ToList();
+        await PostAsync(known.Select(f => Alert(f)));
+
+        // Grafana sorts a group by its labels, so what is new can come first.
+        var (_, answer, _) = await PostAsync(Enumerable.Range(0, 51).Select(i => $"new{i}").Concat(known).Select(f => Alert(f)));
+
+        Assert.Equal((50, 10, 0, 1), Counts(answer));
+    }
+
+    [Fact]
+    public async Task A_burst_does_not_push_out_the_alerts_of_others()
+    {
+        _client.Options.QueueCapacity = 4;
+        _client.Queue.Enqueue(new MonitoringAlert { AlertId = "scom", Name = "Disk full", ReceivedAt = DateTimeOffset.UtcNow });
+        var burst = Enumerable.Range(0, 6).Select(i => $"f{i}").ToList();
+
+        var (status, answer, queued) = await PostAsync(burst.Select(f => Alert(f)));
+
+        Assert.Equal(202, status);
+        Assert.Equal((1, 0, 0, 5), Counts(answer));
+        Assert.Equal(["scom", "f0-1783330200"], queued.Select(a => a.AlertId));
+
+        // The rest is not remembered, so it gets its turn with a later notification.
+        (_, answer, _) = await PostAsync(burst.Select(f => Alert(f)));
+        Assert.Equal((2, 1, 0, 3), Counts(answer));
+    }
+
+    [Fact]
+    public async Task A_bad_payload_is_not_half_accepted()
+    {
+        // Reading a property fails on a name with half a surrogate pair, here after "alerts" was found.
+        var body = new JsonObject { ["alerts"] = new JsonArray(Alert()) }.ToJsonString();
+        body = """{"\ud800aaaaaaaaaaaaaaaaaaaaaaaaaa":1,""" + body[1..];
+
+        var (status, _, queued) = await _client.PostAsync(body);
+
+        Assert.Equal(400, status);
+        Assert.Empty(queued);
+    }
+
     public static TheoryData<string> OtherPayloads()
     {
         JsonObject Without(string field)

@@ -250,18 +250,6 @@ public class GrafanaAlertsToolTests
         Assert.All(log.Lines, l => Assert.Contains("forged", l)); // still there to be read
     }
 
-    private sealed class LogCapture : ILoggerFactory, ILogger
-    {
-        public List<string> Lines { get; } = [];
-        public ILogger CreateLogger(string categoryName) => this;
-        public void AddProvider(ILoggerProvider provider) { }
-        public void Dispose() { }
-        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel logLevel) => true;
-        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-            => Lines.Add(formatter(state, exception));
-    }
-
     [Theory]
     [InlineData("firing", "&state=firing", "firing")]
     [InlineData("PENDING", "&state=firing&state=pending", "pending")]

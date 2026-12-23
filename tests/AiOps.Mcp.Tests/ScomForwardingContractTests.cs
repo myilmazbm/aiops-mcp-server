@@ -33,6 +33,9 @@ public class ScomForwardingContractTests
         AllowedSourceIps = ["192.0.2.10"],
     });
 
+    /// <summary>An alert that is not queued fails the test instead of keeping it waiting forever.</summary>
+    private static CancellationToken Timeout => new CancellationTokenSource(TimeSpan.FromSeconds(10)).Token;
+
     private async Task<(string Answer, AlertQueue Queue)> PostAsync(string body)
     {
         var queue = new AlertQueue(_options, NullLogger<AlertQueue>.Instance);
@@ -63,7 +66,7 @@ public class ScomForwardingContractTests
     public async Task What_the_orchestrator_receives_for_a_scom_alert_is_fixed(string request, string expectedAnswer, string expectedBody)
     {
         var (answer, queue) = await PostAsync(request);
-        var alert = await queue.ReadAllAsync(CancellationToken.None).FirstAsync();
+        var alert = await queue.ReadAllAsync(Timeout).FirstAsync();
 
         var recorder = new Recorder();
         var factory = Substitute.For<IHttpClientFactory>();
@@ -90,12 +93,12 @@ public class ScomForwardingContractTests
     {
         var queue = new AlertQueue(_options, NullLogger<AlertQueue>.Instance);
         var (_, first) = await PostAsync("""{"id":"a","name":"x"}""");
-        var alert = await first.ReadAllAsync(CancellationToken.None).FirstAsync();
+        var alert = await first.ReadAllAsync(Timeout).FirstAsync();
 
         queue.Enqueue(alert);
         queue.Enqueue(alert);
         queue.Enqueue(alert with { AlertId = "end" });
 
-        Assert.Equal(["a", "a", "end"], await queue.ReadAllAsync(CancellationToken.None).Take(3).Select(a => a.AlertId).ToListAsync());
+        Assert.Equal(["a", "a", "end"], await queue.ReadAllAsync(Timeout).Take(3).Select(a => a.AlertId).ToListAsync());
     }
 }

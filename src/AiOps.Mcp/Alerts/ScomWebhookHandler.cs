@@ -13,7 +13,8 @@ public static class ScomWebhookHandler
         AlertQueue queue,
         IOptions<AlertsOptions> optionsAccessor,
         ILoggerFactory loggerFactory)
-        => AlertWebhook.HandleAsync(context, optionsAccessor.Value, loggerFactory, "SCOM", (payload, logger, sender) =>
+        // Any content type: channel scripts in use may not set one.
+        => AlertWebhook.HandleAsync(context, optionsAccessor.Value, loggerFactory, "SCOM", jsonOnly: false, (payload, logger, sender) =>
         {
             var (alert, error) = ScomAlertNormalizer.Normalize(payload, DateTimeOffset.UtcNow);
             if (alert is null)

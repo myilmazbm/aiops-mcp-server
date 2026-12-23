@@ -88,6 +88,28 @@ public class ZabbixWebhookHandlerTests
         Assert.Empty(queued);
     }
 
+    [Fact]
+    public async Task A_forged_alert_does_not_hold_back_the_problem_that_gets_its_id()
+    {
+        await _client.PostAsync(Event(("event_name", "nothing to see"), ("host", "other")));
+
+        var (status, _, queued) = await _client.PostAsync(Event());
+
+        Assert.Equal(202, status);
+        Assert.Equal("lnx01.contoso.local", Assert.Single(queued).Server);
+    }
+
+    [Theory]
+    [InlineData("4711\0\0")]
+    [InlineData("0004711")]
+    public async Task An_event_id_is_a_number_however_it_is_written(string id)
+    {
+        var (_, answer, queued) = await _client.PostAsync(Event(("event_id", id)));
+
+        Assert.Equal("4711", answer.GetProperty("alertId").GetString());
+        Assert.Equal("4711", Assert.Single(queued).AlertId);
+    }
+
     [Theory]
     [InlineData("event_id", "{EVENT.ID}")]
     [InlineData("event_id", "12a")]
@@ -127,6 +149,37 @@ public class ZabbixWebhookHandlerTests
     }
 
     [Fact]
+    public async Task What_zabbix_does_not_know_is_left_out()
+    {
+        var (_, _, queued) = await _client.PostAsync(Event(("host", "*UNKNOWN*"), ("trigger_description", "*UNKNOWN*")));
+
+        var alert = Assert.Single(queued);
+        Assert.Equal((null, null), (alert.Server, alert.Description));
+    }
+
+    [Fact]
+    public async Task A_problem_whose_name_zabbix_does_not_know_is_not_lost()
+    {
+        var (_, _, queued) = await _client.PostAsync(Event(("event_name", "*UNKNOWN*")));
+
+        Assert.Equal("*UNKNOWN*", Assert.Single(queued).Name);
+    }
+
+    [Fact]
+    public async Task A_macro_of_the_shipped_media_type_is_no_value()
+    {
+        // The Test dialog sends the fields nobody filled in as they are in the file.
+        var macros = ShippedParameters();
+
+        var (_, _, queued) = await _client.PostAsync(Event(
+            ("host", macros["host"]), ("trigger_description", macros["trigger_description"])));
+        var alert = Assert.Single(queued);
+        Assert.Equal((null, null), (alert.Server, alert.Description));
+
+        Assert.Equal(400, (await _client.PostAsync(Event(("event_name", macros["event_name"])))).Status);
+    }
+
+    [Fact]
     public async Task Text_from_the_monitored_system_is_one_line_and_bounded()
     {
         var (_, _, queued) = await _client.PostAsync(Event(
@@ -159,8 +212,7 @@ public class ZabbixWebhookHandlerTests
             ["{HOST.HOST}"] = "lnx01.contoso.local",
             ["{TRIGGER.DESCRIPTION}"] = "Less than 5% free.",
         };
-        var fields = Regex.Matches(file, @"^ {8}- name: (\w+)\n {10}value: '([^']*)'$", RegexOptions.Multiline)
-            .ToDictionary(m => m.Groups[1].Value, m => samples[m.Groups[2].Value]);
+        var fields = ShippedParameters().ToDictionary(p => p.Key, p => samples[p.Value]);
         Assert.Equal(samples["{ALERT.SENDTO}"], fields["url"]);
         fields.Remove("url"); // so does the script
 
@@ -177,6 +229,11 @@ public class ZabbixWebhookHandlerTests
         // Zabbix sends nothing for an operation without a template, which keeps recoveries at home.
         Assert.Equal(["PROBLEM"], Regex.Matches(file, @"operation_mode: (\w+)").Select(m => m.Groups[1].Value));
     }
+
+    private static Dictionary<string, string> ShippedParameters()
+        => Regex.Matches(File.ReadAllText(RepoFile("deploy/zabbix/media_aiops.yaml")),
+                @"^ {8}- name: (\w+)\n {10}value: '([^']*)'$", RegexOptions.Multiline)
+            .ToDictionary(m => m.Groups[1].Value, m => m.Groups[2].Value);
 
     private static string RepoFile(string relativePath)
     {

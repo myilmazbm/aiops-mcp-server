@@ -29,16 +29,17 @@ public static partial class GrafanaWebhookHandler
         AlertQueue queue,
         IOptions<AlertsOptions> optionsAccessor,
         ILoggerFactory loggerFactory)
-        => AlertWebhook.HandleAsync(context, optionsAccessor.Value, loggerFactory, "Grafana", (payload, logger, sender) =>
+        => AlertWebhook.HandleAsync(context, optionsAccessor.Value, loggerFactory, "Grafana", jsonOnly: true, (payload, logger, sender) =>
         {
             // Read completely before the first one is queued: a bad payload must not be half accepted.
             if (Read(payload) is not var (firing, resolved))
                 return (null, Expected);
+            var truncated = payload.Prop("truncatedAlerts") is { ValueKind: JsonValueKind.Number } number && number.TryGetInt32(out var count) ? count : 0;
 
             int accepted = 0, duplicates = 0, overLimit = 0;
             foreach (var alert in firing)
             {
-                if (accepted == MaxAlertsPerNotification)
+                if ((accepted == MaxAlertsPerNotification || queue.IsHalfFull) && !queue.IsRemembered(alert))
                 {
                     overLimit++; // not remembered, so the next notification of the group brings it again
                 }
@@ -53,10 +54,9 @@ public static partial class GrafanaWebhookHandler
                 }
             }
 
-            var truncated = payload.Prop("truncatedAlerts") is { ValueKind: JsonValueKind.Number } number && number.TryGetInt32(out var count) ? count : 0;
             logger.Log(overLimit > 0 || truncated > 0 ? LogLevel.Warning : LogLevel.Information,
                 "Grafana notification from {RemoteIp}: {Accepted} accepted, {Duplicates} already accepted, {Resolved} resolved, " +
-                "{OverLimit} over the limit of {Max} per notification, {Truncated} left out by Grafana",
+                "{OverLimit} left for a later one (more than {Max} new, or the queue is half full), {Truncated} left out by Grafana",
                 sender, accepted, duplicates, resolved, overLimit, MaxAlertsPerNotification, truncated);
 
             // Also when nothing was new: after anything but 2xx Grafana sends the whole group again.

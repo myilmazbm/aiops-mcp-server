@@ -22,14 +22,17 @@ internal sealed class WebhookTestClient(WebhookHandler handler)
     public AlertQueue Queue => _queue ??= new AlertQueue(Microsoft.Extensions.Options.Options.Create(Options), NullLogger<AlertQueue>.Instance);
     private AlertQueue? _queue;
 
-    public Task<(int Status, JsonElement Answer, List<MonitoringAlert> Queued)> PostAsync(string body, string remoteIp = "192.0.2.10")
-        => PostAsync(Encoding.UTF8.GetBytes(body), remoteIp);
+    public Task<(int Status, JsonElement Answer, List<MonitoringAlert> Queued)> PostAsync(
+        string body, string remoteIp = "192.0.2.10", string? contentType = "application/json")
+        => PostAsync(Encoding.UTF8.GetBytes(body), remoteIp, contentType);
 
-    public async Task<(int Status, JsonElement Answer, List<MonitoringAlert> Queued)> PostAsync(byte[] body, string remoteIp = "192.0.2.10")
+    public async Task<(int Status, JsonElement Answer, List<MonitoringAlert> Queued)> PostAsync(
+        byte[] body, string remoteIp = "192.0.2.10", string? contentType = "application/json")
     {
         var context = new DefaultHttpContext { RequestServices = new ServiceCollection().AddLogging().BuildServiceProvider() };
         context.Request.Body = new MemoryStream(body);
         context.Request.ContentLength = body.Length;
+        context.Request.ContentType = contentType;
         context.Connection.RemoteIpAddress = IPAddress.Parse(remoteIp);
         var answer = new MemoryStream();
         context.Response.Body = answer;
@@ -47,6 +50,8 @@ internal sealed class WebhookTestClient(WebhookHandler handler)
     {
         var end = new MonitoringAlert { AlertId = "end", Name = "end", ReceivedAt = DateTimeOffset.UnixEpoch };
         queue.Enqueue(end);
-        return await queue.ReadAllAsync(CancellationToken.None).TakeWhile(a => !ReferenceEquals(a, end)).ToListAsync();
+        // Should the mark be held back after all, the test fails instead of waiting forever.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        return await queue.ReadAllAsync(timeout.Token).TakeWhile(a => !ReferenceEquals(a, end)).ToListAsync();
     }
 }

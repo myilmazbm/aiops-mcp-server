@@ -1,5 +1,6 @@
 using AiOps.Contracts;
 using AiOps.Mcp.Alerts;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -56,11 +57,24 @@ public class AlertQueueTests
     }
 
     [Fact]
+    public void The_log_tells_whose_alert_a_full_queue_dropped()
+    {
+        var log = new LogCapture();
+        var queue = new AlertQueue(Options.Create(new AlertsOptions { QueueCapacity = 1 }), log.CreateLogger<AlertQueue>());
+
+        queue.Enqueue(Alert(null, "a"));
+        queue.Enqueue(Alert("zabbix", "b"));
+        queue.Enqueue(Alert("zabbix", "c"));
+
+        Assert.Collection(log.Lines, l => Assert.EndsWith("a (Disk full) from scom", l), l => Assert.EndsWith("b (Disk full) from zabbix", l));
+    }
+
+    [Fact]
     public void What_no_source_mentions_any_more_is_forgotten_first()
     {
         var queue = Queue(capacity: 2 * AlertQueue.MaxRemembered); // an overflow would forget alerts as well
-        queue.Enqueue(Alert("grafana", "old"));
         queue.Enqueue(Alert("grafana", "still firing"));
+        queue.Enqueue(Alert("grafana", "old"));
         for (var i = 0; i < AlertQueue.MaxRemembered - 2; i++)
             queue.Enqueue(Alert("grafana", $"{i}"));
 

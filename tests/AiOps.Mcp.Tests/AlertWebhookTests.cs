@@ -56,6 +56,22 @@ public class AlertWebhookTests
     }
 
     [Theory]
+    [InlineData("text/plain")]
+    [InlineData("application/x-www-form-urlencoded")]
+    [InlineData(null)]
+    public async Task What_a_web_page_can_send_without_asking_is_refused(string? contentType)
+    {
+        Assert.Equal(415, (await ClientFor("zabbix").PostAsync("{}", contentType: contentType)).Status);
+        Assert.Equal(415, (await ClientFor("grafana").PostAsync("""{"alerts":[]}""", contentType: contentType)).Status);
+        // Channel scripts of SCOM have always been free to send this.
+        Assert.Equal(202, (await _scom.PostAsync("""{"alertName":"Disk full"}""", contentType: contentType)).Status);
+    }
+
+    [Fact]
+    public async Task Json_with_a_charset_is_json()
+        => Assert.Equal(202, (await ClientFor("grafana").PostAsync("""{"alerts":[]}""", contentType: "application/json; charset=utf-8")).Status);
+
+    [Theory]
     [InlineData("/webhooks/scom")]
     [InlineData("/webhooks/scom,/webhooks/zabbix", "Zabbix:Url")]
     [InlineData("/webhooks/scom,/webhooks/grafana", "Grafana:Url")]

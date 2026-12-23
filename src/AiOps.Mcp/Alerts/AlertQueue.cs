@@ -15,15 +15,19 @@ public sealed class AlertQueue
     internal const int MaxRemembered = 10_000;
 
     private readonly Channel<MonitoringAlert> _channel;
+    private readonly int _capacity;
     private readonly Lock _gate = new();
     // Newest last; a repeat moves its alert to the end, so what falls out is what no source mentions any more.
-    private readonly OrderedDictionary<string, bool> _remembered = new(StringComparer.Ordinal);
+    // A linked list, because one hostile request can hold thousands of repeats.
+    private readonly LinkedList<Key> _remembered = [];
+    private readonly Dictionary<Key, LinkedListNode<Key>> _nodes = [];
     private long _dropped;
 
     public AlertQueue(IOptions<AlertsOptions> options, ILogger<AlertQueue> logger)
     {
+        _capacity = Math.Max(1, options.Value.QueueCapacity);
         _channel = Channel.CreateBounded<MonitoringAlert>(
-            new BoundedChannelOptions(Math.Max(1, options.Value.QueueCapacity))
+            new BoundedChannelOptions(_capacity)
             {
                 FullMode = BoundedChannelFullMode.DropOldest,
                 SingleReader = true,
@@ -32,16 +36,25 @@ public sealed class AlertQueue
             {
                 Interlocked.Increment(ref _dropped);
                 Forget(dropped);
-                logger.LogWarning("Alert queue full; dropped oldest alert {AlertId} ({Name})", dropped.AlertId, dropped.Name);
+                logger.LogWarning("Alert queue full; dropped oldest alert {AlertId} ({Name}) from {Source}",
+                    dropped.AlertId, dropped.Name, dropped.Source ?? "scom");
             });
     }
 
     public long DroppedCount => Interlocked.Read(ref _dropped);
 
+    public int WaitingCount => _channel.Reader.Count;
+
+    /// <summary>
+    /// From here on Grafana has to wait: its alerts come back with the reminder, while those of SCOM
+    /// and Zabbix that a burst pushes out are lost.
+    /// </summary>
+    public bool IsHalfFull => WaitingCount >= (_capacity + 1) / 2;
+
     /// <summary>False when the same alert was accepted before. A SCOM alert is never held back.</summary>
     public bool Enqueue(MonitoringAlert alert)
     {
-        if (alert.Source is not null && !Remember(Key(alert)))
+        if (alert.Source is not null && !Remember(new Key(alert)))
             return false;
 
         // DropOldest guarantees TryWrite succeeds unless the channel is completed (never is).
@@ -49,27 +62,56 @@ public sealed class AlertQueue
         return true;
     }
 
+    public bool IsRemembered(MonitoringAlert alert)
+    {
+        lock (_gate)
+            return _nodes.ContainsKey(new Key(alert));
+    }
+
     /// <summary>For an alert that did not reach the orchestrator: when the source repeats it, it gets a second chance.</summary>
     public void Forget(MonitoringAlert alert)
     {
         lock (_gate)
-            _remembered.Remove(Key(alert));
+        {
+            if (_nodes.Remove(new Key(alert), out var node))
+                _remembered.Remove(node);
+        }
     }
 
     public IAsyncEnumerable<MonitoringAlert> ReadAllAsync(CancellationToken cancellationToken)
         => _channel.Reader.ReadAllAsync(cancellationToken);
 
-    private static string Key(MonitoringAlert alert) => $"{alert.Source}/{alert.AlertId}";
-
-    private bool Remember(string key)
+    private bool Remember(Key key)
     {
         lock (_gate)
         {
-            var isNew = !_remembered.Remove(key);
-            _remembered.Add(key, true);
-            if (_remembered.Count > MaxRemembered)
-                _remembered.RemoveAt(0);
-            return isNew;
+            if (_nodes.TryGetValue(key, out var node))
+            {
+                _remembered.Remove(node);
+                _remembered.AddLast(node);
+                return false;
+            }
+
+            _nodes.Add(key, _remembered.AddLast(key));
+            if (_nodes.Count > MaxRemembered)
+            {
+                _nodes.Remove(_remembered.First!.Value);
+                _remembered.RemoveFirst();
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Not the id alone: Zabbix numbers its events, and a forged alert with one of the next numbers
+    /// would hold back the real problem that gets it.
+    /// </summary>
+    private readonly record struct Key(string? Source, string AlertId, string Name, string? Server)
+    {
+        public Key(MonitoringAlert alert)
+            : this(alert.Source, alert.AlertId, alert.Name, alert.Server)
+        {
         }
     }
 }
