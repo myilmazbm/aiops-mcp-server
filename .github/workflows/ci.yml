@@ -65,7 +65,8 @@ jobs:
         include:
           # The oldest supported bash (4.2) and gawk (4.0), util-linux 2.23. systemd 219 has no
           # "journalctl --output-fields", iproute2 4.11 no "ss --cgroup". This systemd does not
-          # start on a host with cgroups v2, so the installer is not tested on RHEL 7.
+          # start on a host with cgroups v2, so RHEL 7 is tested without the installer, the journal,
+          # services and timers.
           - name: Oracle Linux 7
             image: oraclelinux:7
             installer: false
@@ -99,7 +100,7 @@ jobs:
           # awk is mawk 1.3.4 of 2020. dpkg instead of rpm.
           - name: Debian 12
             image: debian:12
-            installer: false
+            installer: true
           # mawk of 2025, coreutils 9.7, util-linux 2.41, iproute2 6.15, and the sshd of Debian
           - name: Debian 13
             image: debian:13
@@ -108,7 +109,7 @@ jobs:
           # systemd 249 and iproute2 5.15, between the versions of RHEL 8 and 9
           - name: Ubuntu 22.04
             image: ubuntu:22.04
-            installer: false
+            installer: true
           # coreutils rewritten in Rust, bash 5.3, systemd 259, OpenSSH 10.2
           - name: Ubuntu 26.04
             image: ubuntu:26.04
@@ -134,8 +135,13 @@ jobs:
             awk -v suite="$SUITE" -f deploy/linux/tests/annotate.awk
 
       # Also after a failed step, so that one run shows everything there is to fix.
+      # AppArmor of Ubuntu 24.04 confines unix_chkpwd by its path, even in a privileged container.
+      # PAM reads the shadow file with it, whose mode is 0000 on Red Hat, so root needs a capability
+      # that only later versions of the profile grant. Without it sshd admits nobody there.
       - name: Installer against the real sshd
         if: ${{ !cancelled() && steps.image.outcome == 'success' && matrix.installer }}
         run: |
+          echo 'capability dac_read_search,' | sudo tee -a /etc/apparmor.d/local/unix-chkpwd
+          sudo apparmor_parser --replace /etc/apparmor.d/unix-chkpwd
           bash deploy/linux/tests/run-in-container.sh server |
             awk -v suite="$SUITE" -f deploy/linux/tests/annotate.awk

@@ -495,10 +495,11 @@ forwarding and no file transfer for the account. That script is the security bou
 edit it per environment, and treat every change to it as a security decision.
 
 **Tested distributions.** CI runs the role with the tools of RHEL 7 (as Oracle Linux), 8, 9 and
-10, SLES 15 and 16, Debian 12 and 13, and Ubuntu 22.04, 24.04 and 26.04; on all of them but
-RHEL 7, Debian 12 and Ubuntu 22.04 it also installs the role, signs in with a key and removes
-everything again. All but Ubuntu 24.04 are containers with the packages of the vendor, so the
-kernels of the distributions and SELinux in enforcing mode are not covered.
+10, SLES 15 and 16, Debian 12 and 13, and Ubuntu 22.04, 24.04 and 26.04. On all of them but
+RHEL 7 it also installs the role, signs in with a key and removes everything again. No systemd
+runs in the container of RHEL 7, so reading logs, services and timers is not covered there
+either. All but Ubuntu 24.04 are containers with the packages of the vendor, so the kernels of
+the distributions and SELinux in enforcing mode are not covered.
 
 The MCP host needs the OpenSSH client, which Windows Server 2019 and later offer as a capability.
 If `C:\Windows\System32\OpenSSH\ssh.exe` is missing (elevated; without internet access this needs

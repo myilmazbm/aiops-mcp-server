@@ -2,7 +2,8 @@
 #
 # Runs run-installer-tests.sh in a container with systemd and sshd, which is thrown away
 # afterwards. Needs Docker and mkfs.ext4 on a Linux host with cgroups v2. The container is
-# privileged, so do not run it on a machine that matters.
+# privileged, so do not run it on a machine that matters. If that is Ubuntu 24.04, the images of
+# Red Hat need the AppArmor setting of the ci workflow; without it their sshd admits nobody.
 #
 #   run-in-container.sh IMAGE     an image built from the Dockerfile in this directory
 
