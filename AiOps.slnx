@@ -4,6 +4,7 @@
     <Project Path="src/AiOps.Mcp/AiOps.Mcp.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/AiOps.Mcp.ApiTests/AiOps.Mcp.ApiTests.csproj" />
     <Project Path="tests/AiOps.Mcp.LabTests/AiOps.Mcp.LabTests.csproj" />
     <Project Path="tests/AiOps.Mcp.Tests/AiOps.Mcp.Tests.csproj" />
   </Folder>
