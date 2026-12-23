@@ -1,5 +1,6 @@
 using AiOps.Contracts;
 using AiOps.Mcp.Inventory;
+using AiOps.Mcp.Inventory.Search;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -35,10 +36,12 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
         }
     }
 
-    private static SqlInventoryRepository CreateRepository()
+    private static InventoryDatabase CreateDatabase()
         => new(
             Options.Create(new InventoryOptions { SqlConnectionString = ConnectionString }),
-            NullLogger<SqlInventoryRepository>.Instance);
+            NullLogger<InventoryDatabase>.Instance);
+
+    private static SqlInventoryRepository CreateRepository() => new(CreateDatabase());
 
     private static void RunOnMaster(string sql)
     {
@@ -167,5 +170,89 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
         var (rows, json) = ReadRow("SRV-NULLS");
         Assert.Equal(1, rows);
         Assert.Null(json);
+    }
+
+    // --- Linux ---
+
+    private static LinuxSnapshot LinuxSnapshot(string server, DateTimeOffset collectedAt, params string[] packages) => new()
+    {
+        Server = server,
+        CollectedAt = collectedAt,
+        Sections = new Dictionary<string, string>
+        {
+            ["software"] = System.Text.Json.JsonSerializer.Serialize(packages),
+            ["timers"] = "[]",
+        },
+        Notes = new Dictionary<string, SectionNote> { ["ports"] = new("ss is not installed", null, Incomplete: true) },
+    };
+
+    [SkippableFact]
+    public async Task Linux_snapshot_round_trip()
+    {
+        Skip.IfNot(LocalDbAvailable, "LocalDB not available");
+        var repository = new SqlLinuxInventoryRepository(CreateDatabase());
+        var night = new DateTimeOffset(2026, 12, 20, 2, 0, 0, TimeSpan.FromHours(3));
+
+        Assert.Null(await repository.FindAsync("lnx01", CancellationToken.None));
+        await repository.UpsertAsync(LinuxSnapshot("lnx01", night, "old 1"), CancellationToken.None);
+        await repository.UpsertAsync(LinuxSnapshot("LNX01", night.AddDays(1), "libstdc++6 13", "ğ 1"), CancellationToken.None);
+
+        var stored = await repository.FindAsync("lnx01", CancellationToken.None);
+        Assert.Equal(["libstdc++6 13", "ğ 1"], stored!.Read<string[]>("software")!); // varchar, so only through the escapes
+        Assert.Equal(["software", "timers"], stored.Sections.Keys.Order());
+        Assert.Equal(new SectionNote("ss is not installed", null, Incomplete: true), Assert.Single(stored.Notes).Value);
+        // Not shifted by the offset of this machine.
+        Assert.Equal(night.AddDays(1), stored.CollectedAt);
+        Assert.Equal(TimeSpan.Zero, stored.CollectedAt.Offset);
+
+        // A column of a section that is gone from the snapshot is cleared, unlike in the Windows table.
+        await repository.UpsertAsync(stored with { Sections = new Dictionary<string, string>(), Notes = new Dictionary<string, SectionNote>() }, CancellationToken.None);
+        stored = await repository.FindAsync("lnx01", CancellationToken.None);
+        Assert.Empty(stored!.Sections);
+        Assert.Empty(stored.Notes);
+
+        Assert.Single(await repository.ListServersAsync(CancellationToken.None));
+        await repository.DeleteAsync("lnx01", CancellationToken.None);
+        Assert.Empty(await repository.ListServersAsync(CancellationToken.None));
+    }
+
+    [SkippableFact]
+    public async Task A_database_of_an_earlier_version_gets_the_linux_table_and_keeps_its_rows()
+    {
+        Skip.IfNot(LocalDbAvailable, "LocalDB not available");
+        await CreateRepository().UpsertAsync(Snapshot("SRV-OLD", "WinRM"), CancellationToken.None);
+        await using (var connection = new SqlConnection(ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "DROP TABLE dbo.LinuxInventory; DELETE FROM dbo.SchemaVersions WHERE ScriptName LIKE N'%0002%';";
+            await command.ExecuteNonQueryAsync();
+        }
+
+        await new SqlLinuxInventoryRepository(CreateDatabase()).UpsertAsync(LinuxSnapshot("lnx01", DateTimeOffset.UtcNow), CancellationToken.None);
+
+        Assert.Equal(1, ReadRow("SRV-OLD").Rows);
+    }
+
+    [SkippableFact]
+    public async Task The_search_reads_both_tables()
+    {
+        Skip.IfNot(LocalDbAvailable, "LocalDB not available");
+        var database = CreateDatabase();
+        var night = new DateTimeOffset(2026, 12, 20, 2, 0, 0, TimeSpan.Zero);
+        // One name, two servers.
+        await new SqlInventoryRepository(database).UpsertAsync(Snapshot("web01", "WinRM") with { CollectedAt = night }, CancellationToken.None);
+        await new SqlLinuxInventoryRepository(database).UpsertAsync(LinuxSnapshot("web01", night, "nginx 1"), CancellationToken.None);
+
+        var rows = new List<StoredServer>();
+        await foreach (var row in new SqlStoredInventory(database).ReadAsync(CancellationToken.None))
+            rows.Add(row);
+
+        Assert.Equal([("linux", "web01", night), ("windows", "web01", night)], rows.Select(r => (r.Platform, r.Server, r.CollectedAt)));
+        Assert.Equal("[\"nginx 1\"]", rows[0].Software);
+        Assert.Null(rows[0].Services);
+        Assert.Contains("ss is not installed", rows[0].Notes);
+        Assert.Contains("WinRM", rows[1].Services);
+        Assert.Null(rows[1].Notes);
     }
 }

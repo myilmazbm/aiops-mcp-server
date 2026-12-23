@@ -505,4 +505,15 @@ public class LinuxParserTests
         Assert.Equal("error", LinuxInventoryParser.Parse("lnx01", Answer("#ports", "!ss is not installed"), ["ports"]).Status);
         Assert.Empty(LinuxInventoryParser.Parse("lnx01", Answer("#timers"), ["timers"]).Timers!);
     }
+
+    [Fact]
+    public void The_nightly_sweep_may_read_more_rows_than_the_tool()
+    {
+        var answer = Answer(["#software", .. Enumerable.Range(0, 501).Select(i => $" p{i:000}\t1\tx\ty\t\t")]);
+
+        var result = LinuxInventoryParser.Parse("lnx01", answer, ["software"], maxRows: 5000);
+
+        Assert.Equal(501, result.Software!.Count);
+        Assert.Null(result.TruncatedSections);
+    }
 }

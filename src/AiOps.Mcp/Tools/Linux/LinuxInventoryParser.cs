@@ -9,10 +9,10 @@ internal static partial class LinuxInventoryParser
 {
     public static readonly string[] Sections = ["os", "services", "software", "ports", "disks", "network", "timers"];
 
-    /// <summary>Hard cap per section, as in get_inventory.</summary>
+    /// <summary>Hard cap per section of the tool, as in get_inventory. The nightly sweep passes its own.</summary>
     public const int MaxRows = 500;
 
-    public static GetLinuxInventoryResult Parse(string server, LinuxAnswer answer, IReadOnlyList<string> sections)
+    public static GetLinuxInventoryResult Parse(string server, LinuxAnswer answer, IReadOnlyList<string> sections, int maxRows = MaxRows)
     {
         var errors = new Dictionary<string, string>(StringComparer.Ordinal);
         var truncated = new List<string>();
@@ -38,11 +38,11 @@ internal static partial class LinuxInventoryParser
             // An unreadable section is null; an empty list says that there is nothing.
             if (list.Count == 0 && errors.ContainsKey(section))
                 return null;
-            if (list.Count <= MaxRows)
+            if (list.Count <= maxRows)
                 return list;
             if (!truncated.Contains(section))
                 truncated.Add(section);
-            return list.Take(MaxRows).ToList();
+            return list.Take(maxRows).ToList();
         }
 
         bool Wanted(string section) => sections.Contains(section, StringComparer.Ordinal);

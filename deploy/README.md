@@ -234,7 +234,7 @@ the settings ending in `File` name a file that holds one.
 | `Alerts:QueueCapacity`, `MaxBodyBytes`, `ForwardAttempts`, `ForwardRetryDelayMs` | — | In-memory alert queue size, request size limit (larger is rejected with 413), forward retries and delay. |
 | `Scom:ManagementServer` | `-ScomServer` | FQDN of the SCOM management server. Empty disables the `get_scom_*` tools. |
 | `Scom:JeaEndpointName` | — | `AIOpsScomReader`. |
-| `Linux:Servers` | `-LinuxServers` | Linux servers the tools may reach, by FQDN. Also the allow-list: no other name is ever contacted. Empty hides the `get_linux_*` tools. |
+| `Linux:Servers` | `-LinuxServers` | Linux servers the tools may reach, by FQDN. Also the allow-list: no other name is ever contacted. With `Inventory:SqlConnectionString` set, the nightly sweep reads them too (§10). Empty hides the `get_linux_*` tools. |
 | `Linux:KnownHostsFile` | `-LinuxKnownHostsFile` | Host keys of those servers, mandatory. An unknown or changed key is refused, never learned. |
 | `Linux:IdentityFile` | `-LinuxIdentityFile` | SSH private key. Empty = Kerberos as the service account. |
 | `Linux:User`, `Port`, `SshPath` | — | `aiops-reader`, `22`, and the OpenSSH client of Windows (`System32\OpenSSH\ssh.exe`). For another port see §10. |
@@ -247,10 +247,10 @@ the settings ending in `File` name a file that holds one.
 | `Directory:DefaultSearchBase` | — | Search base DN. Empty = the domain's default naming context. |
 | `Directory:PageSize`, `TimeoutSeconds` | — | LDAP paging and bind/search timeout. |
 | `Inventory:SqlConnectionString` | `-SqlServer` | Integrated security only. Empty disables persistence (`get_inventory` still works live). |
-| `Inventory:Servers` | `-Servers` | Fleet servers of the nightly inventory sweep (DNS names). |
+| `Inventory:Servers` | `-Servers` | Fleet (Windows) servers of the nightly inventory sweep, by DNS name. |
 | `Inventory:NightlyHourLocal` | — | Local hour (0–23) at which the sweep starts. |
 | `Inventory:EmbeddingEndpoint` | `-EmbeddingEndpoint` | OpenAI-compatible embedding service, e.g. `http://<embedding-host>:8000`. |
-| `Inventory:QdrantEndpoint` | `-QdrantEndpoint` | e.g. `http://<qdrant-host>:6334`. `search_inventory` needs both endpoints; with either empty it is disabled. |
+| `Inventory:QdrantEndpoint` | `-QdrantEndpoint` | e.g. `http://<qdrant-host>:6334`. `search_inventory` needs both endpoints; with either empty it is disabled. With `Linux:Servers` set, its literal search works on SQL alone (§10). |
 | `Inventory:EmbeddingModel`, `EmbeddingDimensions`, `QdrantCollection` | — | `bge-m3`, `1024`, `aiops-inventory`. A vector of another length is rejected. |
 | `Remoting:JeaEndpointName`, `WinRmPort` | — | `AIOpsReader`, `5985`. |
 | `Remoting:MaxConcurrency`, `PerServerTimeoutSeconds`, `MaxSessions`, `OpenTimeoutSeconds` | — | Fan-out tuning (20 / 30 / 100 / 15). Do not raise concurrency past the fleet's WinRM quotas. |
@@ -359,7 +359,7 @@ Nothing connects from the fleet toward the MCP host.
 | 6 | SCOM management server(s) → MCP host | 5100/TCP | `/webhooks/scom` |
 | 7 | MCP host → embedding host | 8000/TCP | embeddings (only with `search_inventory`) |
 | 8 | MCP host → Qdrant host | 6334/TCP | vector index (only with `search_inventory`) |
-| 9 | MCP host → every Linux server | 22/TCP, or `Linux:Port` | SSH to the read-only role (only with §10) |
+| 9 | MCP host → every Linux server | 22/TCP, or `Linux:Port` | SSH to the read-only role, for the tools and once a night for the inventory (only with §10) |
 | 10 | MCP host → Zabbix frontend | 443/TCP, or the port in `Zabbix:Url` | Zabbix API (only with §11). Not 10050 or 10051: no agent or Zabbix server is contacted |
 | 11 | MCP host → Grafana | 443/TCP, or the port in `Grafana:Url` | Grafana API (only with §11). Grafana itself queries its data sources |
 
@@ -397,6 +397,16 @@ the gMSA from the "Read-Only Operators" user role.
 
 **Linux server** (root, from a copy of `deploy/linux`): `bash uninstall-aiops-reader.sh`. It
 removes the account, the role and its sshd settings, and reloads sshd.
+
+Take the server out of `Linux:Servers` as well: the next nightly sweep then removes its stored
+inventory. When the list becomes empty there is no such sweep any more, and the rows stay until
+you delete them. The entries in Qdrant stay too, but `search_inventory` leaves them out. To remove
+them, delete the collection (`aiops-inventory`) and restart the service: the next sweep of the Windows
+servers fills a new one.
+
+```powershell
+sqlcmd -S <sql-server> -E -d AiOpsInventory -Q 'DELETE FROM dbo.LinuxInventory'
+```
 
 **Zabbix, Grafana**: revoke the API token there and delete the read-only account.
 
@@ -460,6 +470,12 @@ the known-hosts file is missing or is written with another name than `Linux:Serv
 changed, find out why before you replace it. *Permission denied* → the key was not installed
 there, or `--from` names another address than the one the MCP host connects from. On the server:
 `journalctl -u sshd` (`-u ssh` on Debian and Ubuntu) and `journalctl -t aiops-reader`.
+
+**`search_inventory` does not find a Linux server or one of its packages.** The nightly sweep fills
+the inventory, so a new server appears after the next run. Search for the name in double quotes: the
+`notes` of the answer then name up to ten servers without a snapshot, with an incomplete one, and
+with one older than two days. The reason is in the newest file in `C:\AiOpsMcp\logs`: look for
+*Linux sweep* and *Inventory of <server> is incomplete*.
 
 **Zabbix answers "Not authorized" although the token is right.** Apache may drop the
 `Authorization` header: set `CGIPassAuth On`. Behind an nginx proxy:
@@ -576,6 +592,24 @@ This way has not been tried against a joined server yet.
 
 Every request is logged on the server: `journalctl -t aiops-reader`. `get_linux_logs` leaves
 these entries out.
+
+**Nightly inventory.** With `Inventory:SqlConnectionString` set, the nightly sweep also reads every
+server in `Linux:Servers`: one request per server at `Inventory:NightlyHourLocal`. There is no
+separate switch for it.
+
+- Stored is one row per server in `dbo.LinuxInventory`, without history: system, packages (name and
+  version), services, ports, disks, addresses, timers. That is about 40 to 110 KB, at most 400 KB.
+  The application creates the table itself; the rights of step 3 are enough.
+- An unreachable server keeps its row. A section that could not be read keeps the rows of the last
+  good run, with their date and the reason. An incomplete list replaces a complete one only when
+  that is more than seven days old.
+- A server that is no longer in `Linux:Servers` is removed by the next sweep.
+
+`search_inventory` then searches Windows and Linux servers together. A name in double quotes, such as
+`"openssl 1.1.1"` or `"port 8443"`, is looked up literally in the stored packages, services and
+ports of all configured servers; this needs SQL only. A question without quotes is answered by
+similarity and needs the embedding service and Qdrant. Libraries inside an application, such as a
+log4j jar, are not packages and are not found.
 
 ## 11. Zabbix and Grafana (optional)
 

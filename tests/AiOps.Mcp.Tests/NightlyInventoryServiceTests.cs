@@ -2,6 +2,8 @@ using System.Management.Automation;
 using AiOps.Contracts;
 using AiOps.Mcp.Inventory;
 using AiOps.Mcp.Remoting;
+using AiOps.Mcp.Tools.Linux;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -73,10 +75,14 @@ public class NightlyInventoryServiceTests
     private readonly IInventoryRepository _repository = Substitute.For<IInventoryRepository>();
     private readonly AiOps.Mcp.Inventory.Search.IInventoryIndexer _indexer =
         Substitute.For<AiOps.Mcp.Inventory.Search.IInventoryIndexer>();
+    private readonly ILinuxExecutor _linuxExecutor = Substitute.For<ILinuxExecutor>();
+    private readonly ILinuxInventoryRepository _linuxRepository = Substitute.For<ILinuxInventoryRepository>();
 
-    private NightlyInventoryService CreateService(params string[] servers)
+    private NightlyInventoryService CreateService(params string[] servers) => CreateService(servers, []);
+
+    private NightlyInventoryService CreateService(string[] servers, string[] linuxServers, string? sql = "unused-in-test", IServiceProvider? provider = null)
     {
-        var provider = new ServiceCollection()
+        provider ??= new ServiceCollection()
             .AddSingleton(_repository)
             .BuildServiceProvider();
 
@@ -84,7 +90,9 @@ public class NightlyInventoryServiceTests
             new InventoryCollector(_executor),
             provider,
             _indexer,
-            Options.Create(new InventoryOptions { SqlConnectionString = "unused-in-test", Servers = servers }),
+            new LinuxInventorySweep(_linuxExecutor, _linuxRepository, _indexer,
+                Options.Create(new LinuxOptions { Servers = linuxServers, KnownHostsFile = "known_hosts" }), NullLogger<LinuxInventorySweep>.Instance),
+            Options.Create(new InventoryOptions { SqlConnectionString = sql, Servers = servers }),
             Options.Create(new RemotingOptions()),
             NullLogger<NightlyInventoryService>.Instance);
     }
@@ -165,5 +173,51 @@ public class NightlyInventoryServiceTests
         await CreateService("srv1", "srv2").SweepOnceAsync(CancellationToken.None);
 
         await _repository.Received(2).UpsertAsync(Arg.Any<InventorySnapshot>(), Arg.Any<CancellationToken>());
+    }
+
+    // --- Windows and Linux together ---
+
+    [Fact]
+    public void The_run_is_started_with_the_host()
+        => Assert.Contains(new ServiceCollection().AddInventory(new ConfigurationBuilder().Build()), s => s.ImplementationType == typeof(NightlyInventoryService));
+
+    [Theory]
+    [InlineData(false, false, true, false)]
+    [InlineData(true, false, true, true)]
+    [InlineData(false, true, true, true)]
+    [InlineData(true, true, true, true)]
+    [InlineData(true, true, false, false)]
+    public void The_run_needs_a_database_and_any_server(bool windows, bool linux, bool sql, bool expected)
+        => Assert.Equal(expected, CreateService(windows ? ["srv1"] : [], linux ? ["lnx01"] : [], sql ? "unused-in-test" : "").Enabled);
+
+    [Fact]
+    public async Task Only_what_is_configured_is_contacted()
+    {
+        SetupExecutor(_ => new ServerCallResult { Server = "x", Status = ServerCallStatus.Ok });
+        _linuxExecutor.InvokeAsync(Arg.Any<string>(), Arg.Any<LinuxRequest>(), Arg.Any<CancellationToken>())
+            .Returns(new LinuxCallResult { Server = "lnx01", Status = ServerCallStatus.Unreachable });
+
+        await CreateService(["srv1"], []).RunConfiguredAsync(CancellationToken.None);
+        Assert.NotEmpty(_executor.ReceivedCalls());
+        Assert.Empty(_linuxExecutor.ReceivedCalls());
+        Assert.Empty(_linuxRepository.ReceivedCalls());
+
+        _executor.ClearReceivedCalls();
+        await CreateService([], ["lnx01"]).RunConfiguredAsync(CancellationToken.None);
+        Assert.Empty(_executor.ReceivedCalls());
+        Assert.Single(_linuxExecutor.ReceivedCalls());
+    }
+
+    [Fact]
+    public async Task A_part_that_fails_as_a_whole_does_not_stop_the_other()
+    {
+        _linuxExecutor.InvokeAsync(Arg.Any<string>(), Arg.Any<LinuxRequest>(), Arg.Any<CancellationToken>())
+            .Returns(new LinuxCallResult { Server = "lnx01", Status = ServerCallStatus.Unreachable });
+
+        // Without a repository the Windows part throws before its first server.
+        await CreateService(["srv1"], ["lnx01"], provider: new ServiceCollection().BuildServiceProvider()).RunConfiguredAsync(CancellationToken.None);
+
+        Assert.Empty(_executor.ReceivedCalls());
+        Assert.Single(_linuxExecutor.ReceivedCalls());
     }
 }

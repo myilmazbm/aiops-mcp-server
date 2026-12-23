@@ -38,4 +38,13 @@ public class QdrantPointIdTests
         => Assert.Equal(
             Guid.Parse("b467e6ae-9c4f-1e89-c795-a22c93f4ec0b"),
             QdrantVectorIndex.PointId("srv1.contoso.local"));
+
+    [Fact]
+    public void A_linux_server_with_the_name_of_a_windows_server_has_a_point_of_its_own()
+    {
+        var linux = QdrantVectorIndex.PointId("web01", "linux");
+
+        Assert.NotEqual(QdrantVectorIndex.PointId("web01"), linux);
+        Assert.Equal(linux, QdrantVectorIndex.PointId("WEB01", "linux"));
+    }
 }
