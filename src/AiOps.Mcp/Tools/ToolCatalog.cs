@@ -1,6 +1,7 @@
 using System.Reflection;
 using AiOps.Mcp.Tools.Grafana;
 using AiOps.Mcp.Tools.Linux;
+using AiOps.Mcp.Tools.SearchInventory;
 using AiOps.Mcp.Tools.Zabbix;
 using ModelContextProtocol.Server;
 
@@ -26,7 +27,8 @@ public static class ToolCatalog
     public static IReadOnlyList<Type> For(IConfiguration configuration)
     {
         var hidden = new List<string>();
-        if (configuration.GetSection(LinuxOptions.SectionName).Get<LinuxOptions>() is not { Configured: true })
+        var linux = configuration.GetSection(LinuxOptions.SectionName).Get<LinuxOptions>() is { Configured: true };
+        if (!linux)
             hidden.Add(typeof(LinuxOptions).Namespace!);
         if (configuration.GetSection(ZabbixOptions.SectionName).Get<ZabbixOptions>() is not { Configured: true })
             hidden.Add(typeof(ZabbixOptions).Namespace!);
@@ -36,6 +38,9 @@ public static class ToolCatalog
         return typeof(ToolCatalog).Assembly.GetTypes()
             .Where(t => t.GetCustomAttribute<McpServerToolTypeAttribute>() is not null)
             .Where(t => !hidden.Contains(t.Namespace!, StringComparer.Ordinal))
+            // Two classes for search_inventory: the description of a tool is fixed, and an
+            // installation without Linux servers must not pay for the longer one.
+            .Where(t => !linux || t != typeof(SearchInventoryTool))
             .ToList();
     }
 }

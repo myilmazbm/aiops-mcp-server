@@ -26,6 +26,7 @@ internal static class InventoryServices
         });
         services.AddSingleton<IEmbeddingClient, OpenAiCompatibleEmbeddingClient>();
         services.AddSingleton<IVectorIndex, QdrantVectorIndex>();
+        services.AddSingleton<IStoredInventory, SqlStoredInventory>();
         if (configuration.GetSection(InventoryOptions.SectionName).Get<InventoryOptions>()?.SearchConfigured == true)
             services.AddSingleton<IInventoryIndexer, QdrantInventoryIndexer>();
         else

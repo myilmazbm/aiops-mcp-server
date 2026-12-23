@@ -89,4 +89,24 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
         var hit = Assert.Single(hits); // one point, not two
         Assert.Equal("new summary", hit.Summary);
     }
+
+    [SkippableFact]
+    public async Task A_linux_and_a_windows_server_of_one_name_are_two_points_and_one_can_be_deleted()
+    {
+        Skip.IfNot(_available, "Qdrant not reachable");
+        var index = CreateIndex();
+        var now = DateTimeOffset.UtcNow;
+
+        // Before the first upsert there is no collection.
+        await index.DeleteAsync("web01", "linux", CancellationToken.None);
+
+        await index.UpsertAsync("web01", null, [1f, 0f, 0f, 0f], "windows summary", now, CancellationToken.None);
+        await index.UpsertAsync("web01", "linux", [1f, 0f, 0f, 0f], "linux summary", now, CancellationToken.None);
+        var hits = await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, CancellationToken.None);
+        Assert.Equal([null, "linux"], hits.Select(h => h.Platform).Order());
+
+        await index.DeleteAsync("WEB01", "linux", CancellationToken.None);
+        hits = await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, CancellationToken.None);
+        Assert.Equal("windows summary", Assert.Single(hits).Summary);
+    }
 }

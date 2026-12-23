@@ -75,4 +75,16 @@ public class SearchInventoryToolTests
         await _embedder.DidNotReceiveWithAnyArgs().EmbedAsync(default!, default);
         await _index.DidNotReceiveWithAnyArgs().SearchAsync(default!, default, default);
     }
+
+    [Fact]
+    public async Task Without_linux_servers_the_answer_is_what_it_was()
+    {
+        _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>()).Returns([new[] { 1f }]);
+        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns([new VectorHit("lnx01", 0.9f, "left over", null, "linux"), new VectorHit("SRV1", 0.5f, "server: SRV1", null)]);
+
+        var json = System.Text.Json.JsonSerializer.Serialize(await Call("anything"), McpJsonUtilities.DefaultOptions);
+
+        Assert.Equal("""{"results":[{"server":"SRV1","score":0.5,"summary":"server: SRV1"}]}""", json);
+    }
 }
