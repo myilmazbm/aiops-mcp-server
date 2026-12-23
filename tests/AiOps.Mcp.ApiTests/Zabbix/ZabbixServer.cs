@@ -295,6 +295,10 @@ public sealed class ZabbixServer : IAsyncLifetime
             item["trends"] = "365d";
         foreach (var (field, value) in more ?? [])
             item[field] = value;
+        // Zabbix 8.0 lets only the server itself send values unless an item says otherwise, and the
+        // tests are outside its container.
+        if (item["type"] is 2)
+            item["trapper_hosts"] = "0.0.0.0/0";
         await _admin!.CreateAsync("item.create", "itemids", item);
     }
 
