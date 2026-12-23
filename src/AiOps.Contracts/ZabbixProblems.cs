@@ -105,12 +105,15 @@ public sealed record ZabbixProblemDetailDto
     /// <summary>Set when Zabbix currently cannot evaluate the trigger.</summary>
     public string? TriggerError { get; init; }
 
-    /// <summary>Triggers this one depends on. One of them in problem state is the more likely cause.</summary>
+    /// <summary>
+    /// Triggers this one depends on. One of them in problem state is the more likely cause. Zabbix
+    /// leaves out those on hosts the API account may not see, so an empty list does not rule one out.
+    /// </summary>
     public IReadOnlyList<ZabbixDependencyDto> DependsOn { get; init; } = [];
 
     public IReadOnlyList<ZabbixItemValueDto> Items { get; init; } = [];
 
-    /// <summary>What operators did with the problem, newest first.</summary>
+    /// <summary>What operators did with the problem, newest first. Since Zabbix 8.0 also what a maintenance window did; User is null then.</summary>
     public IReadOnlyList<ZabbixProblemUpdateDto> Updates { get; init; } = [];
 }
 
@@ -144,10 +147,14 @@ public sealed record ZabbixProblemUpdateDto
 {
     public DateTimeOffset? At { get; init; }
 
-    /// <summary>Null when the API account may not see that user.</summary>
+    /// <summary>Null when the API account may not see that user, or when Zabbix itself made the update.</summary>
     public string? User { get; init; }
 
-    /// <summary>closed | acknowledged | commented | severity changed | unacknowledged | suppressed | unsuppressed | ranked as cause | ranked as symptom</summary>
+    /// <summary>
+    /// closed | acknowledged | commented | severity changed | unacknowledged | suppressed | unsuppressed |
+    /// ranked as cause | ranked as symptom; since Zabbix 8.0 also suppressed by maintenance |
+    /// unsuppressed by maintenance | changed by event processing
+    /// </summary>
     public IReadOnlyList<string> Actions { get; init; } = [];
 
     public string? Message { get; init; }

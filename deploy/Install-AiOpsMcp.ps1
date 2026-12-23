@@ -31,7 +31,7 @@ param(
     [string]$InstallDir = 'C:\AiOpsMcp',
     [int]$Port = 5100,
     [string[]]$AllowedClientIps = @(),                  # client IPs allowed to call the MCP endpoint; empty = any source
-    [string[]]$ScomSourceIps = @(),
+    [Alias('ScomSourceIps')] [string[]]$AlertSourceIps = @(),   # IPs allowed to post alerts to /webhooks/* (SCOM, Zabbix, Grafana); empty = any source
     [string]$ScomServer = '',                           # SCOM management server FQDN (enables get_scom_* tools; needs AIOpsScomReader there)
     [string]$EmbeddingEndpoint = '',
     [string]$QdrantEndpoint = '',
@@ -154,7 +154,7 @@ if (Test-Path $configPath) {
     Set-ConfigValue -Config $config -Path @('Inventory', 'SqlConnectionString') -Value "Server=$SqlServer;Database=AiOpsInventory;Integrated Security=true;TrustServerCertificate=true"
     Set-ConfigValue -Config $config -Path @('Inventory', 'Servers') -Value @($Servers)
     if ($PSBoundParameters.ContainsKey('AllowedClientIps'))  { Set-ConfigValue -Config $config -Path @('Mcp', 'AllowedClientIps') -Value @($AllowedClientIps) }
-    if ($PSBoundParameters.ContainsKey('ScomSourceIps'))     { Set-ConfigValue -Config $config -Path @('Alerts', 'AllowedSourceIps') -Value @($ScomSourceIps) }
+    if ($PSBoundParameters.ContainsKey('AlertSourceIps'))    { Set-ConfigValue -Config $config -Path @('Alerts', 'AllowedSourceIps') -Value @($AlertSourceIps) }
     if ($PSBoundParameters.ContainsKey('ScomServer'))        { Set-ConfigValue -Config $config -Path @('Scom', 'ManagementServer') -Value $ScomServer }
     if ($PSBoundParameters.ContainsKey('EmbeddingEndpoint')) { Set-ConfigValue -Config $config -Path @('Inventory', 'EmbeddingEndpoint') -Value $EmbeddingEndpoint }
     if ($PSBoundParameters.ContainsKey('QdrantEndpoint'))    { Set-ConfigValue -Config $config -Path @('Inventory', 'QdrantEndpoint') -Value $QdrantEndpoint }
@@ -163,7 +163,7 @@ if (Test-Path $configPath) {
     $config = New-Object psobject
     Set-ConfigValue -Config $config -Path @('Urls') -Value "http://0.0.0.0:$Port"
     Set-ConfigValue -Config $config -Path @('Mcp', 'AllowedClientIps') -Value @($AllowedClientIps)
-    Set-ConfigValue -Config $config -Path @('Alerts', 'AllowedSourceIps') -Value @($ScomSourceIps)
+    Set-ConfigValue -Config $config -Path @('Alerts', 'AllowedSourceIps') -Value @($AlertSourceIps)
     Set-ConfigValue -Config $config -Path @('Scom', 'ManagementServer') -Value $ScomServer
     Set-ConfigValue -Config $config -Path @('Inventory', 'SqlConnectionString') -Value "Server=$SqlServer;Database=AiOpsInventory;Integrated Security=true;TrustServerCertificate=true"
     Set-ConfigValue -Config $config -Path @('Inventory', 'Servers') -Value @($Servers)

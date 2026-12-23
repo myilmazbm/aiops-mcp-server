@@ -377,6 +377,24 @@ public class ZabbixToolsTests
         Assert.DoesNotContain("Placeholder1", JsonSerializer.Serialize(result));
     }
 
+    /// <summary>Zabbix 8.0 records what a maintenance window did in the same list. An entry without an action would tell nothing.</summary>
+    [Theory]
+    [InlineData(512, "suppressed by maintenance")]
+    [InlineData(1024, "unsuppressed by maintenance")]
+    [InlineData(2048, "changed by event processing")]
+    public async Task Updates_made_by_the_server_itself_are_named(int action, string expected)
+    {
+        var zabbix = new FakeZabbix("8.0.0").On("event.get", $$"""
+            [{"eventid":"1245463","objectid":"1","clock":"1472457242","name":"n","severity":"4","suppressed":"1","r_eventid":"0",
+              "acknowledges":[{"clock":"1472457300","action":"{{action}}","message":"","new_severity":"0"}]}]
+            """);
+
+        var update = Assert.Single((await GetDetail(zabbix)).Problem!.Updates);
+
+        Assert.Equal([expected], update.Actions);
+        Assert.Null(update.User);
+    }
+
     /// <summary>Zabbix quotes the item key in its evaluation errors, with all parameters.</summary>
     [Fact]
     public async Task Errors_hide_the_same_key_parameters_as_the_expression()

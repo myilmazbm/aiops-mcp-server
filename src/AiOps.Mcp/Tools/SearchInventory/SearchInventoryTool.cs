@@ -33,8 +33,7 @@ public static class SearchInventoryTool
                 "search_inventory is not configured: set Inventory:EmbeddingEndpoint and Inventory:QdrantEndpoint.");
 
         var stopwatch = Stopwatch.StartNew();
-        var vectors = await embeddingClient.EmbedAsync([query.Trim()], cancellationToken).ConfigureAwait(false);
-        var hits = await vectorIndex.SearchAsync(vectors[0], ResultLimit, cancellationToken).ConfigureAwait(false);
+        var hits = await SimilarAsync(embeddingClient, vectorIndex, query, includeLinux: false, cancellationToken).ConfigureAwait(false);
 
         loggerFactory.CreateLogger("AiOps.Mcp.Tools.search_inventory").LogInformation(
             "search_inventory queryLength={QueryLength} hits={HitCount} took {ElapsedMs} ms",
@@ -42,13 +41,23 @@ public static class SearchInventoryTool
 
         return new SearchInventoryResult
         {
-            Results = hits.Select(hit => new InventorySearchHit
-            {
-                Server = hit.Server,
-                Score = hit.Score,
-                Summary = hit.Summary is null ? null : TextUtil.Truncate(hit.Summary, MaxSummaryLength),
-                CollectedAt = hit.CollectedAt,
-            }).ToList(),
+            Results = hits.Select(ToHit).ToList(),
         };
     }
+
+    /// <summary>The servers whose summaries are closest to the query.</summary>
+    internal static async Task<IReadOnlyList<VectorHit>> SimilarAsync(
+        IEmbeddingClient embeddingClient, IVectorIndex vectorIndex, string query, bool includeLinux, CancellationToken cancellationToken)
+    {
+        var vectors = await embeddingClient.EmbedAsync([query.Trim()], cancellationToken).ConfigureAwait(false);
+        return await vectorIndex.SearchAsync(vectors[0], ResultLimit, includeLinux, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static InventorySearchHit ToHit(VectorHit hit) => new()
+    {
+        Server = hit.Server,
+        Score = hit.Score,
+        Summary = hit.Summary is null ? null : TextUtil.Truncate(hit.Summary, MaxSummaryLength),
+        CollectedAt = hit.CollectedAt,
+    };
 }

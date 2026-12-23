@@ -52,15 +52,96 @@ jobs:
           sudo AIOPS_DISPOSABLE_MACHINE=yes bash deploy/linux/tests/run-installer-tests.sh |
             awk -v suite=installer -f deploy/linux/tests/annotate.awk
 
-      # The oldest supported bash (4.2), and a distribution whose awk is mawk. Also after a
-      # failed step, so that one run shows everything there is to fix.
-      - name: Role script on other distributions
-        if: ${{ !cancelled() }}
+  # The distributions servers run. Every entry is a job of its own, so that a slow mirror holds
+  # up nothing else. An entry is here for what the others do not have; the comments name it.
+  # The images are pinned to a release, not to a build: servers get the updates as well.
+  linux-distributions:
+    name: linux (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported bash (4.2) and gawk (4.0), util-linux 2.23. systemd 219 has no
+          # "journalctl --output-fields", iproute2 4.11 no "ss --cgroup". This systemd does not
+          # start on a host with cgroups v2, so RHEL 7 is tested without the installer, the journal,
+          # services and timers.
+          - name: Oracle Linux 7
+            image: oraclelinux:7
+            installer: false
+
+          # UBI is the user land of RHEL and needs no sign-in.
+          # bash 4.4, gawk 4.2, coreutils 8.30, systemd 239, iproute2 6.2. OpenSSH 8.0, whose
+          # sshd_config includes no other file, so the installer writes into it.
+          - name: RHEL 8
+            image: registry.access.redhat.com/ubi8-init
+            installer: true
+          # bash 5.1, gawk 5.1, coreutils 8.32, systemd 252, iproute2 6.17. OpenSSH 9.9 with an
+          # sshd_config.d that only root can read.
+          - name: RHEL 9
+            image: registry.access.redhat.com/ubi9-init
+            installer: true
+          # bash 5.2, gawk 5.3, coreutils 9.5, systemd 257, iproute2 7.0
+          - name: RHEL 10
+            image: registry.access.redhat.com/ubi10-init
+            installer: true
+
+          # BCI is the same for SLES. systemd 254, util-linux 2.39, OpenSSH 9.6, and the PAM
+          # configuration of SUSE.
+          - name: SLES 15
+            image: registry.suse.com/bci/bci-init:15.7
+            installer: true
+          # OpenSSH 10.0 with its sshd_config below /usr/etc, coreutils 9.6, iproute2 6.12
+          - name: SLES 16
+            image: registry.suse.com/bci/bci-init:16.0
+            installer: true
+
+          # awk is mawk 1.3.4 of 2020. dpkg instead of rpm.
+          - name: Debian 12
+            image: debian:12
+            installer: true
+          # mawk of 2025, coreutils 9.7, util-linux 2.41, iproute2 6.15, and the sshd of Debian
+          - name: Debian 13
+            image: debian:13
+            installer: true
+
+          # systemd 249 and iproute2 5.15, between the versions of RHEL 8 and 9
+          - name: Ubuntu 22.04
+            image: ubuntu:22.04
+            installer: true
+          # coreutils rewritten in Rust, bash 5.3, systemd 259, OpenSSH 10.2
+          - name: Ubuntu 26.04
+            image: ubuntu:26.04
+            installer: true
+    env:
+      SUITE: ${{ matrix.name }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      # Twice, because now and then a mirror does not answer.
+      - name: Image with the packages of a server
+        id: image
         run: |
-          failed=0
-          for image in oraclelinux:7 debian:12; do
-            echo "== $image"
-            docker run --rm --volume "$PWD:/repo:ro" "$image" bash /repo/deploy/linux/tests/run-tests.sh |
-              awk -v suite="$image" -f deploy/linux/tests/annotate.awk || failed=1
-          done
-          exit "$failed"
+          build=(docker build --build-arg IMAGE=${{ matrix.image }} --tag server deploy/linux/tests)
+          "${build[@]}" || "${build[@]}"
+
+      - name: Role script against real tools
+        run: |
+          docker run --rm --volume "$PWD:/repo:ro" server bash /repo/deploy/linux/tests/run-tests.sh |
+            awk -v suite="$SUITE" -f deploy/linux/tests/annotate.awk
+
+      # Also after a failed step, so that one run shows everything there is to fix.
+      # AppArmor of Ubuntu 24.04 confines unix_chkpwd by its path, even in a privileged container.
+      # PAM reads the shadow file with it, whose mode is 0000 on Red Hat, so root needs a capability
+      # that only later versions of the profile grant. Without it sshd admits nobody there.
+      - name: Installer against the real sshd
+        if: ${{ !cancelled() && steps.image.outcome == 'success' && matrix.installer }}
+        run: |
+          echo 'capability dac_read_search,' | sudo tee -a /etc/apparmor.d/local/unix-chkpwd
+          sudo apparmor_parser --replace /etc/apparmor.d/unix-chkpwd
+          bash deploy/linux/tests/run-in-container.sh server |
+            awk -v suite="$SUITE" -f deploy/linux/tests/annotate.awk

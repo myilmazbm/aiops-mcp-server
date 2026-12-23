@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using AiOps.Contracts;
 using AiOps.Mcp.Alerts;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using NSubstitute;
@@ -24,15 +25,31 @@ public class AlertForwarderServiceTests
         }
     }
 
-    private static ScomAlert Alert(string id = "a1") => new()
+    /// <summary>Takes the alert and starts to work on it instead of answering.</summary>
+    private sealed class SilentHandler : HttpMessageHandler
+    {
+        public int Calls;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Calls);
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new InvalidOperationException("unreachable");
+        }
+    }
+
+    private static MonitoringAlert Alert(string id = "a1") => new()
     {
         AlertId = id,
         Name = "Disk full",
-        Severity = "Critical",
+        Severity = "Error",
         ReceivedAt = DateTimeOffset.UtcNow,
     };
 
-    private (AlertForwarderService Service, AlertQueue Queue) CreateService(HttpMessageHandler handler, int retryDelayMs = 0)
+    private readonly LogCapture _log = new();
+
+    private (AlertForwarderService Service, AlertQueue Queue) CreateService(
+        HttpMessageHandler handler, int retryDelayMs = 0, TimeSpan? timeout = null)
     {
         var options = Options.Create(new AlertsOptions
         {
@@ -41,10 +58,13 @@ public class AlertForwarderServiceTests
             ForwardRetryDelayMs = retryDelayMs,
         });
         var factory = Substitute.For<IHttpClientFactory>();
-        factory.CreateClient(Arg.Any<string>()).Returns(_ => new HttpClient(handler, disposeHandler: false));
+        factory.CreateClient(Arg.Any<string>()).Returns(_ => new HttpClient(handler, disposeHandler: false)
+        {
+            Timeout = timeout ?? AlertForwarderService.AnswerTimeout,
+        });
 
         var queue = new AlertQueue(options, NullLogger<AlertQueue>.Instance);
-        var service = new AlertForwarderService(queue, factory, options, NullLogger<AlertForwarderService>.Instance);
+        var service = new AlertForwarderService(queue, factory, options, _log.CreateLogger<AlertForwarderService>());
         return (service, queue);
     }
 
@@ -74,7 +94,22 @@ public class AlertForwarderServiceTests
         var body = Assert.Single(handler.Bodies);
         using var json = JsonDocument.Parse(body);
         Assert.Equal("a1", json.RootElement.GetProperty("alertId").GetString());
-        Assert.Equal("Critical", json.RootElement.GetProperty("severity").GetString());
+        Assert.Equal("Error", json.RootElement.GetProperty("severity").GetString());
+    }
+
+    [Fact]
+    public async Task A_zabbix_alert_names_its_source_and_nothing_it_does_not_have()
+    {
+        var handler = new SequenceHandler(HttpStatusCode.OK);
+        var (service, _) = CreateService(handler);
+
+        await service.TryForwardAsync(Alert() with { Source = "zabbix" }, CancellationToken.None);
+
+        using var json = JsonDocument.Parse(Assert.Single(handler.Bodies));
+        Assert.Equal(
+            ["alertId", "name", "description", "severity", "priority", "server", "timeRaised", "receivedAt", "source"],
+            json.RootElement.EnumerateObject().Select(p => p.Name));
+        Assert.Equal("zabbix", json.RootElement.GetProperty("source").GetString());
     }
 
     [Fact]
@@ -99,6 +134,75 @@ public class AlertForwarderServiceTests
 
         Assert.False(forwarded);
         Assert.Equal(3, handler.Bodies.Count);
+    }
+
+    [Fact]
+    public async Task An_orchestrator_that_answers_too_late_gets_the_alert_again()
+    {
+        var handler = new SilentHandler();
+        var (service, _) = CreateService(handler, timeout: TimeSpan.FromMilliseconds(50));
+
+        Assert.False(await service.TryForwardAsync(Alert(), CancellationToken.None));
+
+        Assert.Equal(3, handler.Calls);
+        Assert.Equal(3, _log.Lines.Count);
+        Assert.All(_log.Lines, l => Assert.Contains("the orchestrator may have received it", l));
+    }
+
+    [Fact]
+    public async Task Alerts_lost_when_the_service_stops_are_counted_in_the_log()
+    {
+        var handler = new SilentHandler();
+        var (service, queue) = CreateService(handler);
+        for (var i = 0; i < 5; i++)
+            queue.Enqueue(Alert($"{i}"));
+
+        await service.StartAsync(CancellationToken.None);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (Volatile.Read(ref handler.Calls) == 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+        await service.StopAsync(CancellationToken.None);
+
+        Assert.StartsWith("Service stops with 5 accepted alerts", Assert.Single(_log.Lines));
+    }
+
+    [Fact]
+    public async Task Nothing_is_reported_lost_when_everything_was_delivered()
+    {
+        var handler = new SequenceHandler(HttpStatusCode.OK);
+        var (service, queue) = CreateService(handler);
+        queue.Enqueue(Alert());
+
+        await service.StartAsync(CancellationToken.None);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (handler.Bodies.Count == 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+        await Task.Delay(200); // the answer is still to be read
+        await service.StopAsync(CancellationToken.None);
+
+        Assert.Single(handler.Bodies);
+        Assert.Empty(_log.Lines);
+    }
+
+    [Fact]
+    public async Task An_alert_that_could_not_be_delivered_gets_a_second_chance()
+    {
+        // The orchestrator is down for the first alert only; the second one shows that it was dealt with.
+        var handler = new SequenceHandler(
+            HttpStatusCode.InternalServerError, HttpStatusCode.InternalServerError, HttpStatusCode.InternalServerError,
+            HttpStatusCode.OK);
+        var (service, queue) = CreateService(handler);
+        queue.Enqueue(Alert("lost") with { Source = "grafana" });
+        queue.Enqueue(Alert("delivered") with { Source = "grafana" });
+
+        await service.StartAsync(CancellationToken.None);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (handler.Bodies.Count < 4 && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+        await service.StopAsync(CancellationToken.None);
+
+        Assert.True(queue.Enqueue(Alert("lost") with { Source = "grafana" }));
+        Assert.False(queue.Enqueue(Alert("delivered") with { Source = "grafana" }));
     }
 
     [Fact]

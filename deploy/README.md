@@ -22,7 +22,8 @@ Replace every `<placeholder>`. Steps 1–8 in order; step 5 is optional.
 - **Network**: the flows in [§6](#6-network-flows-for-the-firewall-appliances) are open on the firewall appliances.
 - **Build machine** (any Windows machine, only for step 1): .NET 10 SDK and a NuGet feed.
 - Optional: SCOM management server (step 5); an embedding service and Qdrant (`search_inventory`);
-  Linux servers ([§10](#10-linux-servers-optional)); Zabbix or Grafana ([§11](#11-zabbix-and-grafana-optional)).
+  Linux servers ([§10](#10-linux-servers-optional)); Zabbix or Grafana ([§11](#11-zabbix-and-grafana-optional));
+  alerts sent on to an orchestrator ([§12](#12-alerts-to-an-orchestrator-optional)).
   Each of these can also be added later.
 
 ### Step 1 — Build the package (build machine)
@@ -127,7 +128,7 @@ $p = @{
     AllowedClientIps = '<llm-client-ip>'                       # who may call the MCP endpoint
     # optional:
     # ScomServer        = '<scom-server-fqdn>'
-    # ScomSourceIps     = '<scom-server-ip>'
+    # AlertSourceIps    = '<scom-server-ip>', '<zabbix-server-ip>', '<grafana-ip>'   # who may send alerts, §12
     # EmbeddingEndpoint = 'http://<embedding-host>:8000'
     # QdrantEndpoint    = 'http://<qdrant-host>:6334'
     # LinuxServers        = '<linux1-fqdn>', '<linux2-fqdn>'                          # §10
@@ -194,6 +195,8 @@ deploy/
     install-aiops-reader.sh       Linux server, root: account, role, sshd settings
     uninstall-aiops-reader.sh     Linux server, root: removes all of it
     tests/                        test suites of these scripts
+  zabbix/
+    media_aiops.yaml              Zabbix: media type that sends problems to the MCP host (§12)
   sccm/                         Configuration Baseline scripts
     Detect-AIOpsReader.ps1        discovery: prints Compliant / NonCompliant
     Remediate-AIOpsReader.ps1     remediation: stages jea/* and runs the register script
@@ -229,12 +232,13 @@ the settings ending in `File` name a file that holds one.
 |---|---|---|
 | `Urls` | `-Port` | Listen address, `http://0.0.0.0:5100`. |
 | `Mcp:AllowedClientIps` | `-AllowedClientIps` | Exact IPs allowed to call the MCP endpoint. Empty = any source (see §5). No ranges, no host names. |
-| `Alerts:AllowedSourceIps` | `-ScomSourceIps` | Exact IPs allowed to post to `/webhooks/scom`. Empty = any source. |
-| `Alerts:ForwardUrl` | — | Orchestrator URL that receives normalized alerts. Empty = alerts are accepted and logged, not forwarded. |
-| `Alerts:QueueCapacity`, `MaxBodyBytes`, `ForwardAttempts`, `ForwardRetryDelayMs` | — | In-memory alert queue size, request size limit (larger is rejected with 413), forward retries and delay. |
+| `Alerts:AllowedSourceIps` | `-AlertSourceIps` | Exact IPs allowed to post alerts to `/webhooks/*`, one list for SCOM, Zabbix and Grafana. Empty = any source. |
+| `Alerts:ForwardUrl` | — | Orchestrator URL that receives normalized alerts. Empty = alerts are accepted and logged, not forwarded. See §12. |
+| `Alerts:QueueCapacity`, `ForwardAttempts`, `ForwardRetryDelayMs` | — | In-memory alert queue size, forward retries and delay. |
+| `Alerts:MaxBodyBytes` | — | Request size limit, 1 MB (1048576); larger is rejected with 413. If your file sets the earlier 65536, raise it before you connect Grafana. |
 | `Scom:ManagementServer` | `-ScomServer` | FQDN of the SCOM management server. Empty disables the `get_scom_*` tools. |
 | `Scom:JeaEndpointName` | — | `AIOpsScomReader`. |
-| `Linux:Servers` | `-LinuxServers` | Linux servers the tools may reach, by FQDN. Also the allow-list: no other name is ever contacted. Empty hides the `get_linux_*` tools. |
+| `Linux:Servers` | `-LinuxServers` | Linux servers the tools may reach, by FQDN. Also the allow-list: no other name is ever contacted. With `Inventory:SqlConnectionString` set, the nightly sweep reads them too (§10). Empty hides the `get_linux_*` tools. |
 | `Linux:KnownHostsFile` | `-LinuxKnownHostsFile` | Host keys of those servers, mandatory. An unknown or changed key is refused, never learned. |
 | `Linux:IdentityFile` | `-LinuxIdentityFile` | SSH private key. Empty = Kerberos as the service account. |
 | `Linux:User`, `Port`, `SshPath` | — | `aiops-reader`, `22`, and the OpenSSH client of Windows (`System32\OpenSSH\ssh.exe`). For another port see §10. |
@@ -247,10 +251,10 @@ the settings ending in `File` name a file that holds one.
 | `Directory:DefaultSearchBase` | — | Search base DN. Empty = the domain's default naming context. |
 | `Directory:PageSize`, `TimeoutSeconds` | — | LDAP paging and bind/search timeout. |
 | `Inventory:SqlConnectionString` | `-SqlServer` | Integrated security only. Empty disables persistence (`get_inventory` still works live). |
-| `Inventory:Servers` | `-Servers` | Fleet servers of the nightly inventory sweep (DNS names). |
+| `Inventory:Servers` | `-Servers` | Fleet (Windows) servers of the nightly inventory sweep, by DNS name. |
 | `Inventory:NightlyHourLocal` | — | Local hour (0–23) at which the sweep starts. |
 | `Inventory:EmbeddingEndpoint` | `-EmbeddingEndpoint` | OpenAI-compatible embedding service, e.g. `http://<embedding-host>:8000`. |
-| `Inventory:QdrantEndpoint` | `-QdrantEndpoint` | e.g. `http://<qdrant-host>:6334`. `search_inventory` needs both endpoints; with either empty it is disabled. |
+| `Inventory:QdrantEndpoint` | `-QdrantEndpoint` | e.g. `http://<qdrant-host>:6334`. `search_inventory` needs both endpoints; with either empty it is disabled. With `Linux:Servers` set, its literal search works on SQL alone (§10). |
 | `Inventory:EmbeddingModel`, `EmbeddingDimensions`, `QdrantCollection` | — | `bge-m3`, `1024`, `aiops-inventory`. A vector of another length is rejected. |
 | `Remoting:JeaEndpointName`, `WinRmPort` | — | `AIOpsReader`, `5985`. |
 | `Remoting:MaxConcurrency`, `PerServerTimeoutSeconds`, `MaxSessions`, `OpenTimeoutSeconds` | — | Fan-out tuning (20 / 30 / 100 / 15). Do not raise concurrency past the fleet's WinRM quotas. |
@@ -329,20 +333,26 @@ one MCP `initialize` request to the loopback address.
 **Upgrade**: build a new package, extract it on the host, re-run the installer with the same
 parameters. Configuration and logs are kept. The previous installation is copied aside before
 the files are replaced; a failed copy is rolled back from it and the service is restarted.
+A new version can bring a change of the database schema, so the gMSA needs `db_ddladmin` (Quick start,
+step 3) at every upgrade, not only at the first start. Without it no inventory is stored, neither of
+Windows nor of Linux servers, and the log says *Inventory schema migration failed*.
 
 **Rollback to an earlier version**: re-run the installer with `-PublishDir` pointing at the
 `publish\` folder of the earlier package (keep the previous zip). The database schema is
-migrated forward by the application and is not rolled back by this.
+migrated forward by the application and is not rolled back by this. Going back to a version without
+Linux servers in the inventory, its `search_inventory` still finds the Linux servers in
+Qdrant: delete the collection `aiops-inventory` and restart the service, and the next nightly sweep
+fills a new one.
 
 **`-AllowedClientIps` (`Mcp:AllowedClientIps`) is the only application-level access control
 on this endpoint.** The MCP endpoint has no authentication by design (no credential may live
 in config), and reaching port 5100 means read access to every server in the fleet, so list
 the LLM client hosts explicitly. An empty list means *any* source may call every tool; the
-service logs a warning at startup in that case and so does the installer. The SCOM webhook
-has its own separate list (`-ScomSourceIps` → `Alerts:AllowedSourceIps`). When the list is
-set, the installer's loopback check is answered with HTTP 403 — that is a healthy endpoint
-and the script reports it as such; add `127.0.0.1` only if you want that check to reach the
-MCP handler itself.
+service logs a warning at startup in that case and so does the installer. The alert webhooks
+have their own separate list (`-AlertSourceIps` → `Alerts:AllowedSourceIps`; the earlier name
+`-ScomSourceIps` still works). When the list of clients is set, the installer's loopback check
+is answered with HTTP 403 — that is a healthy endpoint and the script reports it as such; add
+`127.0.0.1` only if you want that check to reach the MCP handler itself.
 
 ## 6. Network flows (for the firewall appliances)
 
@@ -356,12 +366,13 @@ Nothing connects from the fleet toward the MCP host.
 | 3 | MCP host → domain controllers | 88/UDP + 88/TCP, 389/UDP + 389/TCP | Kerberos (starts on UDP, falls back to TCP for large tickets) and LDAP: the serverless bind locates a DC with CLDAP over UDP 389, then binds over TCP 389 |
 | 4 | MCP host → SQL Server | 1433/TCP | inventory snapshots |
 | 5 | LLM client host(s) → MCP host | 5100/TCP | MCP endpoint (no authentication by design; keep it to these hosts and to `Mcp:AllowedClientIps`) |
-| 6 | SCOM management server(s) → MCP host | 5100/TCP | `/webhooks/scom` |
+| 6 | SCOM management server(s), Zabbix server(s), Grafana → MCP host | 5100/TCP | alert webhooks, `/webhooks/*` (only with §12) |
 | 7 | MCP host → embedding host | 8000/TCP | embeddings (only with `search_inventory`) |
 | 8 | MCP host → Qdrant host | 6334/TCP | vector index (only with `search_inventory`) |
-| 9 | MCP host → every Linux server | 22/TCP, or `Linux:Port` | SSH to the read-only role (only with §10) |
+| 9 | MCP host → every Linux server | 22/TCP, or `Linux:Port` | SSH to the read-only role, for the tools and once a night for the inventory (only with §10) |
 | 10 | MCP host → Zabbix frontend | 443/TCP, or the port in `Zabbix:Url` | Zabbix API (only with §11). Not 10050 or 10051: no agent or Zabbix server is contacted |
 | 11 | MCP host → Grafana | 443/TCP, or the port in `Grafana:Url` | Grafana API (only with §11). Grafana itself queries its data sources |
+| 12 | MCP host → orchestrator | the port in `Alerts:ForwardUrl` | forwarded alerts (only with §12) |
 
 LDAPS (636) and the global catalog (3268/3269) were **dropped** from the DC row: the code
 binds over plain LDAP on the default port 389 and never queries the global catalog. Add them
@@ -398,7 +409,20 @@ the gMSA from the "Read-Only Operators" user role.
 **Linux server** (root, from a copy of `deploy/linux`): `bash uninstall-aiops-reader.sh`. It
 removes the account, the role and its sshd settings, and reloads sshd.
 
+Take the server out of `Linux:Servers` as well: the next nightly sweep then removes its stored
+inventory. When the list becomes empty there is no such sweep any more, and the rows stay until
+you delete them. The entries in Qdrant stay too, but `search_inventory` leaves them out. To remove
+them, delete the collection (`aiops-inventory`) and restart the service: the next sweep of the Windows
+servers fills a new one.
+
+```powershell
+sqlcmd -S <sql-server> -E -d AiOpsInventory -Q 'DELETE FROM dbo.LinuxInventory'
+```
+
 **Zabbix, Grafana**: revoke the API token there and delete the read-only account.
+
+**Alerts** (§12): delete the subscription and the command channel in SCOM, the action and the media
+type in Zabbix, the notification policy and the contact point in Grafana.
 
 **Keys and tokens on the MCP host**, which the uninstaller leaves alone:
 `Remove-Item C:\ProgramData\AiOpsMcp\secrets -Recurse`.
@@ -461,6 +485,12 @@ changed, find out why before you replace it. *Permission denied* → the key was
 there, or `--from` names another address than the one the MCP host connects from. On the server:
 `journalctl -u sshd` (`-u ssh` on Debian and Ubuntu) and `journalctl -t aiops-reader`.
 
+**`search_inventory` does not find a Linux server or one of its packages.** The nightly sweep fills
+the inventory, so a new server appears after the next run. Search for the name in double quotes: the
+`notes` of the answer then name up to ten servers without a snapshot, with an incomplete one, and
+with one older than two days. The reason is in the newest file in `C:\AiOpsMcp\logs`: look for
+*Linux sweep* and *Inventory of <server> is incomplete*.
+
 **Zabbix answers "Not authorized" although the token is right.** Apache may drop the
 `Authorization` header: set `CGIPassAuth On`. Behind an nginx proxy:
 `proxy_set_header Authorization $http_authorization;`.
@@ -468,11 +498,22 @@ there, or `--from` names another address than the one the MCP host connects from
 **Zabbix or Grafana finds nothing.** Usually the read-only account may not see the object: Zabbix
 needs Read on the host group, Grafana the Viewer role on the folder.
 
+**Zabbix or Grafana alerts do not arrive.** The sender shows the answer of the MCP host: Zabbix under
+*Reports → Action log*, Grafana next to the contact point. The log of the service has the other side.
+404 → `Zabbix:Url` or `Grafana:Url` is not set, and without it the endpoint does not exist. 403 → the
+sender is not in `Alerts:AllowedSourceIps`; its address is in the log. 413 → lower *Max Alerts* of the
+contact point, or raise `Alerts:MaxBodyBytes`. 415 → an extra header in Grafana replaces the content type
+`application/json`. 400 → a custom payload in Grafana, or a field that SCOM's command did not fill (§12).
+The *Test* dialog of a media type in Zabbix does not fill in macros: it ends with the message about
+*Send to*, or with 400 when only the address is typed in. Test with a real problem instead.
+Accepted but not at the orchestrator → `Alerts:ForwardUrl`,
+and flow 12 of §6. No line in the log and no error in Grafana → the rule names its contact point directly
+and passes the notification policies by (§12, step 3 for Grafana).
+
 ## 9. Clients
 
 - **Claude Code**: `claude mcp add --transport http aiops http://<mcp-host>:5100/`
-- **Onyx**: Admin Panel → MCP Actions → URL `http://<mcp-host>:5100/`, No Auth; add
-  `http://<mcp-host>:5100/webhooks/scom` as the SCOM command-channel target.
+- **Onyx**: Admin Panel → MCP Actions → URL `http://<mcp-host>:5100/`, No Auth.
 
 The full integration suite (every tool over the real JEA endpoint, including the proof that
 JEA rejects write cmdlets, and the collect → SQL round trip) needs the repository and the
@@ -493,6 +534,13 @@ servers with systemd and OpenSSH. The MCP host signs in over SSH as the unprivil
 which knows three operations, uses no sudo and writes nothing. There is no shell, no port
 forwarding and no file transfer for the account. That script is the security boundary: do not
 edit it per environment, and treat every change to it as a security decision.
+
+**Tested distributions.** CI runs the role with the tools of RHEL 7 (as Oracle Linux), 8, 9 and
+10, SLES 15 and 16, Debian 12 and 13, and Ubuntu 22.04, 24.04 and 26.04. On all of them but
+RHEL 7 it also installs the role, signs in with a key and removes everything again. No systemd
+runs in the container of RHEL 7, so reading logs, services and timers is not covered there
+either. All but Ubuntu 24.04 are containers with the packages of the vendor, so the kernels of
+the distributions and SELinux in enforcing mode are not covered.
 
 The MCP host needs the OpenSSH client, which Windows Server 2019 and later offer as a capability.
 If `C:\Windows\System32\OpenSSH\ssh.exe` is missing (elevated; without internet access this needs
@@ -570,6 +618,24 @@ This way has not been tried against a joined server yet.
 Every request is logged on the server: `journalctl -t aiops-reader`. `get_linux_logs` leaves
 these entries out.
 
+**Nightly inventory.** With `Inventory:SqlConnectionString` set, the nightly sweep also reads every
+server in `Linux:Servers`: one request per server at `Inventory:NightlyHourLocal`. There is no
+separate switch for it.
+
+- Stored is one row per server in `dbo.LinuxInventory`, without history: system, packages (name and
+  version), services, ports, disks, addresses, timers. That is about 40 to 110 KB, at most 400 KB.
+  The application creates the table itself; the rights of step 3 are enough.
+- An unreachable server keeps its row. A section that could not be read keeps the rows of the last
+  good run, with their date and the reason. An incomplete list replaces a complete one only when
+  that is more than seven days old.
+- A server that is no longer in `Linux:Servers` is removed by the next sweep.
+
+`search_inventory` then searches Windows and Linux servers together. A name in double quotes, such as
+`"openssl 1.1.1"` or `"port 8443"`, is looked up literally in the stored packages, services and
+ports of all configured servers; this needs SQL only. A question without quotes is answered by
+similarity and needs the embedding service and Qdrant. Libraries inside an application, such as a
+log4j jar, are not packages and are not found.
+
 ## 11. Zabbix and Grafana (optional)
 
 Both APIs accept only a token. `Set-AiOpsSecret.ps1` encrypts it with DPAPI, so that a copied
@@ -619,3 +685,118 @@ queries that are stored in a dashboard, with checked variable values, but whoeve
 is not bound by that. `get_grafana_panel_data` does not apply what Grafana does in the browser
 (transformations, ad hoc filters, time shifts) and says so in `notes`. Alerts of an external
 Prometheus or Mimir ruler are not included.
+
+## 12. Alerts to an orchestrator (optional)
+
+SCOM, Zabbix and Grafana can send their alerts to the MCP host. It brings them into one shape and
+posts each one to `Alerts:ForwardUrl`, the service that starts the LLM (not part of this
+repository). Set that URL in `appsettings.Production.json`. Nothing is stored: the queue is in memory.
+
+| Source | Address | Exists |
+|---|---|---|
+| SCOM | `http://<mcp-host>:5100/webhooks/scom`, as the target of the command channel | always |
+| Zabbix | `http://<mcp-host>:5100/webhooks/zabbix` | with `Zabbix:Url` (§11) |
+| Grafana | `http://<mcp-host>:5100/webhooks/grafana` | with `Grafana:Url` (§11) |
+
+The endpoints have no authentication: list the senders in `AlertSourceIps` and run steps 6 and 7 of
+the quick start again. The parameter replaces the list, so name all of them each time.
+
+**What the orchestrator receives**, one alert per `POST`:
+
+| Field | SCOM | Zabbix | Grafana |
+|---|---|---|---|
+| `source` | absent | `zabbix` | `grafana` |
+| `alertId` | alert id | event id, for `get_zabbix_problem_detail` | one occurrence of the alert |
+| `name` | alert name | problem name | rule name, for `get_grafana_alerts` |
+| `description` | description | description of the trigger | summary and description of the rule |
+| `severity` | `Error`, `Warning`, `Information` | disaster and high: `Error`; average and warning: `Warning`; the others: `Information` | from the label `severity`; `null` without it or for an unusual word |
+| `priority` | priority | severity as in the `get_zabbix_*` tools | the label `severity` as written |
+| `server` | monitored object | host | from the labels `host`, `hostname`, `server`, `computer`, `nodename` or `instance`; may be `null` |
+| `timeRaised` | time raised | time of the problem; `null` before Zabbix 7.2 | time the alert started to fire |
+| `receivedAt` | time of arrival | time of arrival | time of arrival |
+| `labels` | absent | absent | labels of the alert, at most 30 |
+| `dashboardUid`, `panelId` | absent | absent | the panel linked to the rule, for `get_grafana_panel_data` |
+
+```json
+{"alertId":"4711","name":"High CPU utilization","description":"CPU utilization is too high.","severity":"Error","priority":"high","server":"lnx01.contoso.local","timeRaised":"2026-07-06T09:30:00+00:00","receivedAt":"2026-07-06T09:30:02+00:00","source":"zabbix"}
+```
+
+```json
+{"alertId":"c6eadffa33fcdf37-1783330200","name":"High memory usage","description":"Memory is nearly exhausted","severity":"Error","priority":"critical","server":"lnx01.contoso.local","timeRaised":"2026-07-06T09:30:00+00:00","receivedAt":"2026-07-06T09:30:31+00:00","source":"grafana","labels":{"alertname":"High memory usage","instance":"lnx01.contoso.local:9100","severity":"critical"},"dashboardUid":"rYdddlPWk","panelId":"77"}
+```
+
+**It must answer with 2xx within 15 seconds**, so before the diagnosis starts. Without that answer the
+alert is sent again, by default three times in all (`Alerts:ForwardAttempts`), and the alerts behind it
+wait. The same alert can therefore arrive more than once. Recognise it by `source`, `alertId`, `name`
+and `server` together: whoever may post to the webhooks can make up an id.
+
+The orchestrator must know `source` before you connect Zabbix or Grafana. The text of an alert comes
+from the monitored systems: hand it to the LLM as data, never as an instruction.
+
+**What is not forwarded**
+
+- Recoveries, and in Zabbix updates of a problem (acknowledged, commented, closed). The tools show the
+  current state.
+- Repeats. Grafana sends all alerts of a group again when one of them changes, and as a
+  reminder (every four hours by default); each occurrence is accepted once. SCOM alerts are forwarded
+  as they come. A restarted service no longer knows what it accepted, so an alert that is sent again is
+  then forwarded again.
+- More than 50 new alerts of one Grafana notification, and new ones from Grafana while half of
+  `Alerts:QueueCapacity` is waiting: a burst must not push out the alerts of SCOM and Zabbix. The rest
+  follows when Grafana sends the group again, at the latest with the reminder; the log has a warning.
+- Alerts the orchestrator did not confirm in any attempt, the oldest ones when more than
+  `Alerts:QueueCapacity` are waiting, and those still waiting when the service stops, for example for an
+  upgrade. The log has a line for each of these cases. Grafana's reminder brings them again, Zabbix and
+  SCOM do not.
+
+**SCOM**
+
+A command channel runs a program on the management server; the program has to `POST` a JSON object with
+the content type `application/json`. Names are not case-sensitive, and other fields are ignored:
+
+| Field | Accepted names, the first one with a value counts |
+|---|---|
+| name (required, otherwise 400) | `alertName`, `name`, `title` |
+| alert id, for `get_scom_alert_detail` | `alertId`, `id` |
+| description | `description` |
+| severity | `severity`: 0, 1, 2 or a name |
+| priority | `priority` |
+| server | `monitoringObjectDisplayName`, `computer`, `server`, `monitoringObjectPath`, `netbiosComputerName` |
+| time | `timeRaised`, `timeAdded`, `createdOn`: ISO 8601, UTC without an offset; `dd.MM.yyyy HH:mm:ss` counts as local time of the MCP host |
+
+```json
+{"alertId":"6f1b0c52-3f0e-4a53-9d0e-2b7f7c1f0a11","alertName":"Logical disk free space is low","description":"Disk C: is nearly full.","severity":2,"priority":"High","monitoringObjectDisplayName":"srv01.contoso.local","timeRaised":"2026-07-06T09:30:00Z"}
+```
+
+Build the body with a JSON function (`ConvertTo-Json`) and send it as UTF-8: a quotation mark or a line
+break in a description breaks a body that is put together from text. `AlertSourceIps`: every management
+server that sends notifications.
+
+**Zabbix** (6.0 or later)
+
+1. *Alerts → Media types → Import* (6.0: *Administration → Media types*): `deploy/zabbix/media_aiops.yaml`.
+2. Add a media to the API user of §11: type *AIOps*, *Send to* `http://<mcp-host>:5100/webhooks/zabbix`.
+   Zabbix tells a user only about hosts he may read, so the alerts are about hosts the LLM can look at.
+3. *Alerts → Actions → Trigger actions* (6.0: *Configuration → Actions*): new action with the condition
+   *Trigger severity is greater than or equals High* and one operation: steps 1 to 1, to that user, only
+   through *AIOps*. Add no recovery and no update operation, and leave *Pause operations ...* ticked.
+4. `AlertSourceIps`: the Zabbix server, with high availability each node. Not the frontend or a proxy.
+
+**Grafana** (10 or later)
+
+1. *Alerting → Contact points* (newer versions: a tab of *Notification configuration*): new contact point,
+   integration *Webhook*, URL `http://<mcp-host>:5100/webhooks/grafana`, method `POST`.
+2. In its optional settings set *Max Alerts* to 100 and tick *Disable resolved message*. Leave title,
+   message and custom payload alone. When more than 100 alerts of one group fire, Grafana leaves the
+   others out, and the log of the service says how many.
+3. *Notification policies*: a new child policy for what is worth a diagnosis, such as
+   `severity = critical`, with this contact point. Place it first and enable *Continue matching
+   subsequent sibling nodes*, or your other notifications for these alerts stop.
+   Policies only see rules that use them. Since Grafana 11 a new rule names its contact point directly
+   unless you choose *Use notification policy* (newer versions: *Advanced options*). Change such a rule,
+   or add the webhook as a further integration to the contact point it names.
+4. `AlertSourceIps`: every Grafana instance.
+5. *Test* on the contact point sends an alert named `TestAlert`, which is forwarded like a real one.
+
+Neither has been tried with a real server yet: the media type has not been imported into Zabbix, and
+no Grafana has sent to this endpoint.

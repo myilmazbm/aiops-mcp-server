@@ -2,7 +2,7 @@ using System.Net;
 
 namespace AiOps.Mcp.Http;
 
-/// <summary>Shared source-address handling for the two HTTP surfaces (MCP and the SCOM webhook).</summary>
+/// <summary>Shared source-address handling for the two HTTP surfaces (MCP and the alert webhooks).</summary>
 public static class ClientAddress
 {
     /// <summary>

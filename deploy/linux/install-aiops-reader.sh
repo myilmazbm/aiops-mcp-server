@@ -41,9 +41,15 @@ readonly account=aiops-reader
 readonly home=/etc/aiops-reader
 readonly role_dir=/opt/aiops-reader/bin
 readonly keys=/etc/ssh/aiops-reader.authorized_keys
-# The file itself: renaming over a symbolic link would replace the link.
+# The file itself: renaming over a symbolic link would replace the link. SUSE 16 keeps the file
+# of the package below /usr/etc, and sshd reads that one while there is none in /etc/ssh.
 config=$(readlink -f /etc/ssh/sshd_config)
+[[ -e $config || ! -e /usr/etc/ssh/sshd_config ]] || config=/usr/etc/ssh/sshd_config
 readonly config
+# Where the copies of it go. Nothing is written below /usr, which can be read-only.
+beside=$config
+[[ $config != /usr/etc/* ]] || beside=/etc/ssh/sshd_config
+readonly beside
 readonly dropin=/etc/ssh/sshd_config.d/00-aiops-reader.conf
 readonly begin='# BEGIN aiops-reader, managed by install-aiops-reader.sh'
 readonly end='# END aiops-reader'
@@ -105,11 +111,15 @@ use_dropin=false
 if grep -Eiq '^[[:space:]]*Include[[:space:]].*/etc/ssh/sshd_config\.d/\*\.conf' "$config"; then
   use_dropin=true
 fi
+# An update of the package can take a block out of its file, but not the ways to sign in, which
+# would then lead to a shell.
+$use_dropin || [[ $config != /usr/etc/* ]] ||
+  die "$config does not include ${dropin%/*}/*.conf; copy it to /etc/ssh first, sshd then reads the copy"
 
 # sshd tells the outcome of its settings only for a connection it is given. If another block
 # depends on the client address, the outcome for a made-up address proves nothing: that block
 # could give the account a shell from the network of the MCP host.
-conditional=$(cat "$config" "${dropin%/*}"/*.conf 2>/dev/null |
+conditional=$(cat "$config" "${dropin%/*}"/*.conf /usr/etc/ssh/sshd_config.d/*.conf 2>/dev/null |
   grep -Ei '^[[:space:]]*Match[[:space:]=](.*[[:space:]])?(Address|Host|LocalAddress|LocalPort|RDomain)[[:space:]=]')
 if [[ -n $conditional && ( -z $from || $from == */* ) ]]; then
   echo "$conditional" >&2
@@ -183,7 +193,7 @@ block=$(match_block) && [[ -n $block ]] || die 'cannot create the settings for s
 
 # In the directory of sshd_config, because then the file changes, and changes back, by a
 # rename. Written in place it would be left empty on a full disk, and sshd accepts an empty file.
-backup=$(mktemp -d "$config.aiops-reader.XXXXXX") || die 'mktemp failed'
+backup=$(mktemp -d "$beside.aiops-reader.XXXXXX") || die 'mktemp failed'
 trap 'rm -rf "$backup"' EXIT
 trap 'exit 1' INT TERM HUP
 # Copies keep owner, mode and SELinux label.
@@ -193,7 +203,7 @@ cp -a "$config" "$backup/config" && cp -a "$config" "$backup/new" || die "cannot
 restore() {
   # Without the block a .k5login would admit the service to a normal shell.
   [[ $begins == 1 || -f $backup/dropin ]] || rm -f "$home/.k5login"
-  if mv -f "$backup/config" "$config" &&
+  if { cmp -s "$backup/config" "$config" || mv -f "$backup/config" "$config"; } &&
      if [[ -f $backup/dropin ]]; then mv -f "$backup/dropin" "$dropin"; else rm -f "$dropin"; fi; then
     rm -rf "$backup"
     echo 'The previous sshd configuration was put back.' >&2
@@ -206,7 +216,8 @@ trap restore EXIT
 awk -v b="$begin" -v e="$end" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' \
   "$backup/config" >"$backup/new" || die "cannot prepare $config"
 if $use_dropin; then
-  install -d -m 0755 "${dropin%/*}"
+  # Red Hat ships it readable for root only. An existing directory keeps its mode.
+  [[ -d ${dropin%/*} ]] || install -d -m 0755 "${dropin%/*}"
   printf '%s\n' '# Managed by install-aiops-reader.sh' "$block" >"$dropin" || die "cannot write $dropin"
   chmod 0600 "$dropin"
 else

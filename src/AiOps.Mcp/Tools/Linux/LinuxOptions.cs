@@ -7,9 +7,10 @@ public sealed partial class LinuxOptions
     public const string SectionName = "Linux";
 
     /// <summary>
-    /// The Linux servers the tools may reach, by the name used in the known-hosts file. Doubles
-    /// as an allow-list: a server name from a tool call is only ever matched against this list,
-    /// so caller text never becomes an argument of ssh.exe. Empty disables the Linux tools.
+    /// The Linux servers the tools may reach and the nightly inventory sweep reads, by the name
+    /// used in the known-hosts file. Doubles as an allow-list: a server name from a tool call is
+    /// only ever matched against this list, so caller text never becomes an argument of ssh.exe.
+    /// Empty disables both.
     /// </summary>
     public string[] Servers { get; set; } = [];
 

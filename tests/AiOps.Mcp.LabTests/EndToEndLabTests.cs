@@ -34,9 +34,9 @@ public class EndToEndLabTests
         Assert.NotEmpty(result.Snapshot.Ports!);
         Assert.NotEmpty(result.Snapshot.Hotfix!);
 
-        var repository = new SqlInventoryRepository(
+        var repository = new SqlInventoryRepository(new InventoryDatabase(
             Options.Create(new InventoryOptions { SqlConnectionString = SqlConnection }),
-            NullLogger<SqlInventoryRepository>.Instance);
+            NullLogger<InventoryDatabase>.Instance));
         await repository.UpsertAsync(result.Snapshot, CancellationToken.None);
         // Second upsert proves MERGE-update against the real schema (still one row).
         await repository.UpsertAsync(result.Snapshot, CancellationToken.None);

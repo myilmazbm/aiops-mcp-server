@@ -10,9 +10,15 @@ set -u -o pipefail
 
 readonly account=aiops-reader
 readonly home=/etc/aiops-reader
-# The file itself: renaming over a symbolic link would replace the link.
+# The file itself: renaming over a symbolic link would replace the link. SUSE 16 keeps the file
+# of the package below /usr/etc, and sshd reads that one while there is none in /etc/ssh.
 config=$(readlink -f /etc/ssh/sshd_config)
+[[ -e $config || ! -e /usr/etc/ssh/sshd_config ]] || config=/usr/etc/ssh/sshd_config
 readonly config
+# Where the copies of it go. Nothing is written below /usr, which can be read-only.
+beside=$config
+[[ $config != /usr/etc/* ]] || beside=/etc/ssh/sshd_config
+readonly beside
 readonly dropin=/etc/ssh/sshd_config.d/00-aiops-reader.conf
 readonly begin='# BEGIN aiops-reader, managed by install-aiops-reader.sh'
 readonly end='# END aiops-reader'
@@ -32,7 +38,7 @@ if [[ $begins == 1 || -f $dropin ]]; then
   # In the directory of sshd_config, because then the file changes, and changes back, by a
   # rename. Written in place it would be left empty on a full disk, and sshd accepts an empty
   # file. Copies keep owner, mode and SELinux label.
-  backup=$(mktemp -d "$config.aiops-reader.XXXXXX") || die 'mktemp failed'
+  backup=$(mktemp -d "$beside.aiops-reader.XXXXXX") || die 'mktemp failed'
   if ! { cp -a "$config" "$backup/config" && cp -a "$config" "$backup/new" &&
       awk -v b="$begin" -v e="$end" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' \
         "$backup/config" >"$backup/new"; }; then
@@ -42,7 +48,8 @@ if [[ $begins == 1 || -f $dropin ]]; then
   [[ -d /etc/apt && ! -d /run/sshd ]] && install -d -m 0755 /run/sshd
   if ! { { [[ ! -f $dropin ]] || mv -f "$dropin" "$backup/dropin"; } &&
       { cmp -s "$backup/new" "$config" || mv -f "$backup/new" "$config"; } && sshd -t; }; then
-    mv -f "$backup/config" "$config" && { [[ ! -f $backup/dropin ]] || mv -f "$backup/dropin" "$dropin"; } ||
+    { cmp -s "$backup/config" "$config" || mv -f "$backup/config" "$config"; } &&
+      { [[ ! -f $backup/dropin ]] || mv -f "$backup/dropin" "$dropin"; } ||
       die "the block could not be removed, and the previous sshd configuration could not be put back; it is in $backup"
     rm -rf "$backup"
     die 'the block could not be removed, or sshd rejects the configuration without it; the previous one was put back'

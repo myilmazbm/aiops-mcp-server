@@ -64,7 +64,7 @@ param(
     [string]$InstallDir = 'C:\AiOpsMcp',
     [int]$Port = 5100,
     [string[]]$AllowedClientIps = @(),
-    [string[]]$ScomSourceIps = @(),
+    [Alias('ScomSourceIps')] [string[]]$AlertSourceIps = @(),
     [string]$ScomServer = '',
     [string]$EmbeddingEndpoint = '',
     [string]$QdrantEndpoint = '',
@@ -356,7 +356,7 @@ if ($ScomServer) {
 # ---- semantic search (optional) ---------------------------------------------------------------
 
 if ([bool]$EmbeddingEndpoint -ne [bool]$QdrantEndpoint) {
-    Write-Check WARN 'search_inventory' 'only one of -EmbeddingEndpoint / -QdrantEndpoint was given; the tool needs both and stays disabled'
+    Write-Check WARN 'search_inventory' 'only one of -EmbeddingEndpoint / -QdrantEndpoint was given; the semantic search needs both and stays off'
 }
 if ($EmbeddingEndpoint) { Test-HttpEndpoint -Name 'Embedding endpoint' -Url $EmbeddingEndpoint }
 if ($QdrantEndpoint)    { Test-HttpEndpoint -Name 'Qdrant endpoint' -Url $QdrantEndpoint }
@@ -407,7 +407,7 @@ if (@($AllowedClientIps).Count -eq 0) {
 } else {
     Test-IpList -Name 'AllowedClientIps' -Values $AllowedClientIps
 }
-if (@($ScomSourceIps).Count -gt 0) { Test-IpList -Name 'ScomSourceIps' -Values $ScomSourceIps }
+if (@($AlertSourceIps).Count -gt 0) { Test-IpList -Name 'AlertSourceIps' -Values $AlertSourceIps }
 
 # ---- install location, port, package ----------------------------------------------------------
 

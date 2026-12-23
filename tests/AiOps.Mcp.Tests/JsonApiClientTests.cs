@@ -169,8 +169,9 @@ public class JsonApiClientTests
     [Fact]
     public async Task Caller_cancellation_propagates()
     {
-        var (client, _) = Create(async (_, ct) => { await Task.Delay(Timeout.Infinite, ct); return Text("{}"); });
-        using var cts = new CancellationTokenSource(50);
+        using var cts = new CancellationTokenSource();
+        // Cancelled by the request itself: on a busy machine a timer can fire after the client's own time-out.
+        var (client, _) = Create(async (_, ct) => { await cts.CancelAsync(); await Task.Delay(Timeout.Infinite, ct); return Text("{}"); });
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Send(client, cancellationToken: cts.Token));
     }

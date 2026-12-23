@@ -1,0 +1,176 @@
+name: Monitoring APIs
+
+# The Zabbix and Grafana tools against the official images of both. The unit tests answer with
+# what we believe these servers say; here they say it themselves.
+#
+# Every container is thrown away with the runner and listens on its loopback address only. No
+# secret of the repository is involved.
+
+on:
+  pull_request:
+    paths: &paths
+      - .github/workflows/monitoring-apis.yml
+      - tests/AiOps.Mcp.ApiTests/**
+      - src/AiOps.Mcp/Tools/Zabbix/**
+      - src/AiOps.Mcp/Tools/Grafana/**
+      - src/AiOps.Mcp/Http/**
+      - src/AiOps.Mcp/Secrets/**
+      - src/AiOps.Mcp/TextUtil.cs
+      - src/AiOps.Mcp/AiOps.Mcp.csproj
+      - src/AiOps.Contracts/Zabbix*.cs
+      - src/AiOps.Contracts/Grafana*.cs
+      - Directory.Build.props
+      - deploy/README.md # section 11 lists the Zabbix methods the role needs; a test compares
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Without it a misspelt variable would skip the tests and the job would be green.
+  AIOPS_API_TESTS_REQUIRED: "true"
+
+defaults:
+  run:
+    shell: bash # with pipefail, unlike the default shell
+
+jobs:
+  zabbix:
+    name: Zabbix ${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # The database is the one the image of that version is published with.
+        include:
+          - { version: "6.0", database: "postgres:14-alpine" }
+          - { version: "7.0", database: "postgres:16-alpine" }
+          - { version: "8.0", database: "postgres:18-alpine" }
+    env:
+      VERSION: ${{ matrix.version }}
+      DATABASE: ${{ matrix.database }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      # Before the containers start, so that both do not compete for the processor.
+      - name: Build
+        run: dotnet build tests/AiOps.Mcp.ApiTests --configuration Release
+
+      - name: Pull images
+        run: |
+          for image in "$DATABASE" "zabbix/zabbix-server-pgsql:alpine-$VERSION-latest" "zabbix/zabbix-web-nginx-pgsql:alpine-$VERSION-latest"; do
+            docker pull --quiet "$image" || { sleep 15; docker pull --quiet "$image"; } || { sleep 60; docker pull --quiet "$image"; }
+          done
+
+      # The tests wait until everything is up. The short intervals make the server notice new
+      # items and an agent that does not answer within seconds instead of minutes.
+      - name: Start Zabbix
+        run: |
+          POSTGRES_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          export POSTGRES_PASSWORD
+          docker network create aiops
+          docker run --detach --name db --network aiops \
+            --env POSTGRES_USER=zabbix --env POSTGRES_PASSWORD --env POSTGRES_DB=zabbix "$DATABASE"
+          database=(--env DB_SERVER_HOST=db --env POSTGRES_USER=zabbix --env POSTGRES_PASSWORD --env POSTGRES_DB=zabbix)
+          docker run --detach --name zabbix-server --init --network aiops --publish 127.0.0.1:10051:10051 "${database[@]}" \
+            --env ZBX_CACHEUPDATEFREQUENCY=2 --env ZBX_UNREACHABLEPERIOD=5 --env ZBX_UNREACHABLEDELAY=2 --env ZBX_UNAVAILABLEDELAY=5 \
+            "zabbix/zabbix-server-pgsql:alpine-$VERSION-latest"
+          docker run --detach --name zabbix-web --network aiops --publish 127.0.0.1:8080:8080 "${database[@]}" \
+            --env ZBX_SERVER_HOST=zabbix-server --env PHP_TZ=UTC \
+            "zabbix/zabbix-web-nginx-pgsql:alpine-$VERSION-latest"
+
+      # A step that runs out of time has failed, a job that does is cancelled and prints no logs.
+      # Grafana's tests are filtered out by name; what belongs to neither runs in both jobs.
+      - name: Test
+        timeout-minutes: 28
+        env:
+          AIOPS_ZABBIX_URL: http://127.0.0.1:8080
+          AIOPS_ZABBIX_TRAPPER: 127.0.0.1:10051
+          AIOPS_ZABBIX_EXPECTED_VERSION: ${{ matrix.version }}
+        run: |
+          dotnet test tests/AiOps.Mcp.ApiTests --configuration Release --no-build --filter "FullyQualifiedName!~.Grafana." \
+            --logger "console;verbosity=normal" -- RunConfiguration.TreatNoTestsAsError=true |
+            awk -v suite="Zabbix $VERSION" -f tests/AiOps.Mcp.ApiTests/annotate.awk
+
+      - name: Container logs
+        if: failure()
+        run: &logs |
+          docker ps --all
+          for name in $(docker ps --all --format '{{.Names}}'); do
+            echo "::group::$name"
+            docker logs --tail 200 "$name" 2>&1
+            echo "::endgroup::"
+          done
+
+  grafana:
+    name: Grafana ${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: "10.4", image: "10.4.19-security-01" }
+          - { version: "11.6", image: "11.6" }
+          - { version: "12.4", image: "12.4" }
+          - { version: "13.4", image: "13.4" }
+    env:
+      VERSION: ${{ matrix.version }}
+      IMAGE: grafana/grafana:${{ matrix.image }}
+      PROMETHEUS: prom/prometheus:v3.17.0
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build
+        run: dotnet build tests/AiOps.Mcp.ApiTests --configuration Release
+
+      - name: Pull images
+        run: |
+          for image in "$PROMETHEUS" "$IMAGE"; do
+            docker pull --quiet "$image" || { sleep 15; docker pull --quiet "$image"; } || { sleep 60; docker pull --quiet "$image"; }
+          done
+
+      # Prometheus scrapes itself, which is all the tests need. One attempt per evaluation: the
+      # rule that fails on purpose would otherwise be tried again for a while before it reports.
+      # Grafana 13 would replace a plugin by a newer version while the tests use it.
+      - name: Start Grafana
+        run: |
+          GF_SECURITY_ADMIN_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$GF_SECURITY_ADMIN_PASSWORD"
+          echo "AIOPS_GRAFANA_ADMIN_PASSWORD=$GF_SECURITY_ADMIN_PASSWORD" >> "$GITHUB_ENV"
+          export GF_SECURITY_ADMIN_PASSWORD
+          files=$PWD/tests/AiOps.Mcp.ApiTests/Grafana
+          docker network create aiops
+          docker run --detach --name prometheus --network aiops "$PROMETHEUS"
+          docker run --detach --name grafana --network aiops --publish 127.0.0.1:3000:3000 \
+            --env GF_SECURITY_ADMIN_PASSWORD --env GF_UNIFIED_ALERTING_MAX_ATTEMPTS=1 \
+            --env GF_ANALYTICS_REPORTING_ENABLED=false --env GF_ANALYTICS_CHECK_FOR_UPDATES=false \
+            --env GF_PLUGINS_PREINSTALL_AUTO_UPDATE=false \
+            --volume "$files/provisioning:/etc/grafana/provisioning:ro" --volume "$files/dashboards:/var/lib/grafana-dashboards:ro" "$IMAGE"
+
+      - name: Test
+        timeout-minutes: 15
+        env:
+          AIOPS_GRAFANA_URL: http://127.0.0.1:3000
+          AIOPS_GRAFANA_EXPECTED_VERSION: ${{ matrix.version }}
+        run: |
+          dotnet test tests/AiOps.Mcp.ApiTests --configuration Release --no-build --filter "FullyQualifiedName!~.Zabbix." \
+            --logger "console;verbosity=normal" -- RunConfiguration.TreatNoTestsAsError=true |
+            awk -v suite="Grafana $VERSION" -f tests/AiOps.Mcp.ApiTests/annotate.awk
+
+      - name: Container logs
+        if: failure()
+        run: *logs

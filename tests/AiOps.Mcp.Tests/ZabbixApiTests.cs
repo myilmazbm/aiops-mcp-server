@@ -121,7 +121,7 @@ public class ZabbixApiTests
         Assert.True((await HostGet(zabbix)).Ok);
         Assert.True((await HostGet(zabbix)).Ok);
 
-        // The version is asked once, without a token: Zabbix rejects apiinfo.version with one.
+        // The version is asked once, without a token: before 8.0 Zabbix rejects apiinfo.version with one.
         Assert.Equal(["apiinfo.version", "host.get", "host.get"], zabbix.Requests.Select(r => r.Method));
         Assert.Equal([false, true, true], zabbix.Requests.Select(r => r.Authenticated));
         Assert.All(zabbix.Requests, r => Assert.False(r.Body.TryGetProperty("auth", out _)));

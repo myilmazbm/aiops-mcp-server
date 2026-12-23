@@ -11,15 +11,19 @@ public sealed class NightlyInventoryService(
     InventoryCollector collector,
     IServiceProvider serviceProvider,
     Search.IInventoryIndexer indexer,
+    LinuxInventorySweep linuxSweep,
     IOptions<InventoryOptions> inventoryOptions,
     IOptions<RemotingOptions> remotingOptions,
     ILogger<NightlyInventoryService> logger) : BackgroundService
 {
     private readonly InventoryOptions _options = inventoryOptions.Value;
 
+    internal bool Enabled
+        => !string.IsNullOrEmpty(_options.SqlConnectionString) && (_options.Servers.Length > 0 || linuxSweep.Configured);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (string.IsNullOrEmpty(_options.SqlConnectionString) || _options.Servers.Length == 0)
+        if (!Enabled)
         {
             logger.LogWarning("Nightly inventory sweep disabled: no SQL connection string or no servers configured");
             return;
@@ -41,7 +45,7 @@ public sealed class NightlyInventoryService(
 
             try
             {
-                await SweepOnceAsync(stoppingToken).ConfigureAwait(false);
+                await RunConfiguredAsync(stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -76,6 +80,27 @@ public sealed class NightlyInventoryService(
         return delay < TimeSpan.Zero ? TimeSpan.Zero : delay;
     }
 
+    /// <summary>The Windows and the Linux part, whichever is configured. Neither can stop the other.</summary>
+    internal Task RunConfiguredAsync(CancellationToken cancellationToken)
+    {
+        return Task.WhenAll(
+            _options.Servers.Length > 0 ? GuardedAsync("Windows", SweepOnceAsync) : Task.CompletedTask,
+            linuxSweep.Configured ? GuardedAsync("Linux", linuxSweep.SweepOnceAsync) : Task.CompletedTask);
+
+        async Task GuardedAsync(string part, Func<CancellationToken, Task> sweep)
+        {
+            try
+            {
+                await sweep(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                logger.LogError(ex, "The {Part} part of the nightly inventory sweep failed", part);
+            }
+        }
+    }
+
+    /// <summary>The Windows part.</summary>
     public async Task SweepOnceAsync(CancellationToken cancellationToken)
     {
         // Resolved lazily so the repository (and its SQL connection) is only touched when a sweep runs.

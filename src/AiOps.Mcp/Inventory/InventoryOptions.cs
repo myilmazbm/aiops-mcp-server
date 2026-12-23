@@ -21,7 +21,8 @@ public sealed class InventoryOptions
 
     /// <summary>
     /// Base URL of an OpenAI-compatible embedding service (vLLM serving bge-m3).
-    /// Empty disables semantic indexing and search_inventory.
+    /// Empty disables semantic indexing and with it search_inventory; when Linux servers are
+    /// configured, its literal search remains.
     /// </summary>
     public string? EmbeddingEndpoint { get; set; }
 

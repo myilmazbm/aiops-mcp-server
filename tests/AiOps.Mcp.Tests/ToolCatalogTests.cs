@@ -1,6 +1,9 @@
+using AiOps.Mcp.Inventory;
 using AiOps.Mcp.Tools;
 using AiOps.Mcp.Tools.GetEvents;
+using AiOps.Mcp.Tools.Linux;
 using AiOps.Mcp.Tools.Scom;
+using AiOps.Mcp.Tools.SearchInventory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Server;
@@ -64,5 +67,24 @@ public class ToolCatalogTests
                 "get_grafana_alerts", "search_grafana_dashboards", "get_grafana_dashboard", "get_grafana_panel_data",
             },
             names.ToHashSet());
+    }
+
+    [Theory]
+    [InlineData(false, typeof(SearchInventoryTool), typeof(FleetSearchTool))]
+    [InlineData(true, typeof(FleetSearchTool), typeof(SearchInventoryTool))]
+    public void Search_inventory_is_offered_once_with_the_query_as_its_only_argument(bool linux, Type expected, Type other)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { [linux ? "Linux:Servers:0" : "Unrelated"] = "lnx01.contoso.local" }).Build();
+        var types = ToolCatalog.For(configuration);
+        Assert.Contains(expected, types);
+        Assert.DoesNotContain(other, types);
+
+        // A parameter whose type is not a registered service is shown to the LLM as an argument.
+        var services = new ServiceCollection().AddLogging().AddInventory(configuration).AddLinux(configuration);
+        services.AddMcpServer().WithConfiguredTools(configuration);
+        using var provider = services.BuildServiceProvider();
+        var tool = Assert.Single(provider.GetServices<McpServerTool>(), t => t.ProtocolTool.Name == "search_inventory");
+        Assert.Equal(["query"], tool.ProtocolTool.InputSchema.GetProperty("properties").EnumerateObject().Select(p => p.Name));
     }
 }
