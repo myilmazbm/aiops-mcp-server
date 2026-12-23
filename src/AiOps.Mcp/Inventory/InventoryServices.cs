@@ -10,6 +10,8 @@ internal static class InventoryServices
         services.AddSingleton<InventoryDatabase>();
         services.AddSingleton<InventoryCollector>();
         services.AddSingleton<IInventoryRepository, SqlInventoryRepository>();
+        services.AddSingleton<ILinuxInventoryRepository, SqlLinuxInventoryRepository>();
+        services.AddSingleton<LinuxInventorySweep>();
         services.AddHostedService<NightlyInventoryService>();
 
         // Named client + singleton service (not a typed client): the singleton indexer would

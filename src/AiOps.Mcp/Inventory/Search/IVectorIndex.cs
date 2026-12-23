@@ -6,11 +6,21 @@ using Qdrant.Client.Grpc;
 
 namespace AiOps.Mcp.Inventory.Search;
 
-public sealed record VectorHit(string Server, float Score, string? Summary, DateTimeOffset? CollectedAt);
+/// <summary>Values of "platform" in the vector index and in the results of search_inventory.</summary>
+internal static class InventoryPlatform
+{
+    public const string Windows = "windows";
+    public const string Linux = "linux";
+}
+
+/// <param name="Platform">Null for a Windows server; its points are older than the field.</param>
+public sealed record VectorHit(string Server, float Score, string? Summary, DateTimeOffset? CollectedAt, string? Platform = null);
 
 public interface IVectorIndex
 {
-    Task UpsertAsync(string server, float[] vector, string summary, DateTimeOffset collectedAt, CancellationToken cancellationToken);
+    /// <param name="platform">Null for a Windows server.</param>
+    Task UpsertAsync(string server, string? platform, float[] vector, string summary, DateTimeOffset collectedAt, CancellationToken cancellationToken);
+    Task DeleteAsync(string server, string? platform, CancellationToken cancellationToken);
     Task<IReadOnlyList<VectorHit>> SearchAsync(float[] vector, int limit, CancellationToken cancellationToken);
 }
 
@@ -32,27 +42,42 @@ public sealed class QdrantVectorIndex(IOptions<InventoryOptions> options, ILogge
 
     /// <summary>
     /// Deterministic point id from the server name. Uppercased invariantly first, so
-    /// casing (including Turkish ı → I) never produces a second point for one server.
+    /// casing (including Turkish ı → I) never produces a second point for one server. A Linux
+    /// and a Windows server of one name are two: no host name contains the slash.
     /// </summary>
-    internal static Guid PointId(string server)
-        => new(MD5.HashData(Encoding.UTF8.GetBytes(server.ToUpperInvariant())));
+    internal static Guid PointId(string server, string? platform = null)
+    {
+        var name = server.ToUpperInvariant();
+        return new(MD5.HashData(Encoding.UTF8.GetBytes(platform is null ? name : $"{platform}/{name}")));
+    }
 
     public async Task UpsertAsync(
-        string server, float[] vector, string summary, DateTimeOffset collectedAt, CancellationToken cancellationToken)
+        string server, string? platform, float[] vector, string summary, DateTimeOffset collectedAt, CancellationToken cancellationToken)
     {
         await EnsureCollectionAsync(vector.Length, cancellationToken).ConfigureAwait(false);
 
         var point = new PointStruct
         {
-            Id = PointId(server),
+            Id = PointId(server, platform),
             Vectors = vector,
         };
         point.Payload["server"] = server;
         point.Payload["summary"] = summary;
         point.Payload["collectedAt"] = collectedAt.UtcDateTime.ToString("O");
+        if (platform is not null)
+            point.Payload["platform"] = platform;
 
         await _client.Value.UpsertAsync(_options.QdrantCollection, [point], cancellationToken: cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    public async Task DeleteAsync(string server, string? platform, CancellationToken cancellationToken)
+    {
+        if (await _client.Value.CollectionExistsAsync(_options.QdrantCollection, cancellationToken).ConfigureAwait(false))
+        {
+            await _client.Value.DeleteAsync(_options.QdrantCollection, PointId(server, platform), cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
     }
 
     public async Task<IReadOnlyList<VectorHit>> SearchAsync(float[] vector, int limit, CancellationToken cancellationToken)
@@ -71,7 +96,8 @@ public sealed class QdrantVectorIndex(IOptions<InventoryOptions> options, ILogge
                 CollectedAt: payload.TryGetValue("collectedAt", out var c)
                     && DateTimeOffset.TryParse(c.StringValue, null, System.Globalization.DateTimeStyles.RoundtripKind, out var dto)
                     ? dto
-                    : null);
+                    : null,
+                Platform: payload.TryGetValue("platform", out var p) ? p.StringValue : null);
         }).ToList();
     }
 

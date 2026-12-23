@@ -62,8 +62,8 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
         var index = CreateIndex();
         var collectedAt = new DateTimeOffset(2026, 7, 6, 2, 0, 0, TimeSpan.Zero);
 
-        await index.UpsertAsync("SQL01", [1f, 0f, 0f, 0f], "server: SQL01\nsoftware: SQL Server", collectedAt, CancellationToken.None);
-        await index.UpsertAsync("WEB01", [0f, 1f, 0f, 0f], "server: WEB01\nsoftware: IIS", collectedAt, CancellationToken.None);
+        await index.UpsertAsync("SQL01", null, [1f, 0f, 0f, 0f], "server: SQL01\nsoftware: SQL Server", collectedAt, CancellationToken.None);
+        await index.UpsertAsync("WEB01", null, [0f, 1f, 0f, 0f], "server: WEB01\nsoftware: IIS", collectedAt, CancellationToken.None);
 
         var hits = await index.SearchAsync([0.9f, 0.1f, 0f, 0f], limit: 2, CancellationToken.None);
 
@@ -81,8 +81,8 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
         var index = CreateIndex();
         var now = DateTimeOffset.UtcNow;
 
-        await index.UpsertAsync("srv1.contoso.local", [1f, 0f, 0f, 0f], "old summary", now, CancellationToken.None);
-        await index.UpsertAsync("SRV1.CONTOSO.LOCAL", [1f, 0f, 0f, 0f], "new summary", now, CancellationToken.None);
+        await index.UpsertAsync("srv1.contoso.local", null, [1f, 0f, 0f, 0f], "old summary", now, CancellationToken.None);
+        await index.UpsertAsync("SRV1.CONTOSO.LOCAL", null, [1f, 0f, 0f, 0f], "new summary", now, CancellationToken.None);
 
         var hits = await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, CancellationToken.None);
 
