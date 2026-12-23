@@ -26,3 +26,30 @@ jobs:
       # Unit tests only. tests/AiOps.Mcp.LabTests needs a real fleet and never runs here.
       - name: Test
         run: dotnet test tests/AiOps.Mcp.Tests --configuration Release --no-build
+
+  # The Linux role is a shell script whose behaviour depends on the real journalctl, ss and
+  # systemctl, which the Windows job cannot provide.
+  linux-role:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Role script against real tools
+        run: bash deploy/linux/tests/run-tests.sh
+
+      - name: Installer when something goes wrong
+        run: bash deploy/linux/tests/run-installer-sandbox-tests.sh
+
+      # Creates the account, changes sshd and signs in over it. The runner is thrown away.
+      # Its image makes /opt writable for everybody, which the installer rightly refuses.
+      - name: Installer against the real sshd
+        run: |
+          sudo chmod 755 /opt
+          sudo AIOPS_DISPOSABLE_MACHINE=yes bash deploy/linux/tests/run-installer-tests.sh
+
+      # The oldest supported bash (4.2), and a distribution whose awk is mawk.
+      - name: Role script on other distributions
+        run: |
+          for image in oraclelinux:7 debian:12; do
+            docker run --rm --volume "$PWD:/repo:ro" "$image" bash /repo/deploy/linux/tests/run-tests.sh
+          done

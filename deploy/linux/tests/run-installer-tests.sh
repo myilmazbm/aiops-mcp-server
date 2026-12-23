@@ -1,0 +1,79 @@
+#!/bin/bash
+#
+# Installs the role on THIS machine, signs in through the real sshd on 127.0.0.1 and removes
+# everything again. For a disposable machine only (a CI runner): it changes accounts and the
+# sshd configuration. Needs root, systemd and an OpenSSH server.
+#
+#   sudo AIOPS_DISPOSABLE_MACHINE=yes deploy/linux/tests/run-installer-tests.sh
+
+set -u -o pipefail
+[[ ${AIOPS_DISPOSABLE_MACHINE-} == yes && $EUID == 0 ]] || { echo 'refused: read the header of this script' >&2; exit 2; }
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+work=$(mktemp -d)
+trap 'umount "$work/disk" 2>/dev/null; systemctl reset-failed aiops-probe.service 2>/dev/null; rm -rf "$work"' EXIT
+failed=0
+check() { # check NAME COMMAND...
+  if "${@:2}"; then echo "ok    $1"; else echo "FAIL  $1"; failed=1; fi
+}
+
+systemctl start ssh 2>/dev/null || systemctl start sshd || exit 1
+cp /etc/ssh/sshd_config "$work/original"
+ssh-keygen -q -t ed25519 -N '' -f "$work/key"
+ssh-keyscan -t ed25519 127.0.0.1 >"$work/known_hosts" 2>/dev/null
+client=(ssh -F none -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityFile="$work/key" -o ConnectTimeout=5
+  -o UserKnownHostsFile="$work/known_hosts" -o LogLevel=ERROR)
+ask() { "${client[@]}" "${@:2}" -- aiops-reader@127.0.0.1 "$1" </dev/null 2>&1; }
+
+check 'install' bash "$here/install-aiops-reader.sh" --public-key-file "$work/key.pub" --from 127.0.0.1
+check 'install again' bash "$here/install-aiops-reader.sh" --public-key-file "$work/key.pub" --from 127.0.0.1
+
+answer=$(ask "v1 inventory sections=b3M")
+check 'the role answers' test "${answer%%$'\n'*}" = 'aiops-reader 1'
+answer=$(ask 'v1 metrics')
+check 'metrics are complete' test "${answer##*$'\n'}" = .
+check 'metrics have no problem' test -z "$(grep '^!' <<<"$answer")"
+answer=$(ask 'v1 logs since=MQ until=OTk5OTk5OTk5OQ max=MQ')
+check 'the journal is readable' test "$(grep -c '^ {' <<<"$answer")" = 1
+# "kernel-panic-probe", twice: the second search must not find the audit entry of the first.
+ask 'v1 logs since=MQ until=OTk5OTk5OTk5OQ max=OQ text=a2VybmVsLXBhbmljLXByb2Jl' >/dev/null
+sleep 1
+answer=$(ask 'v1 logs since=MQ until=OTk5OTk5OTk5OQ max=OQ text=a2VybmVsLXBhbmljLXByb2Jl')
+check 'a search does not find itself' test "$(grep -c '^ {' <<<"$answer")" = 0
+
+# systemd-run makes the command line the description of the unit.
+systemd-run --quiet --unit=aiops-probe -- /bin/false --password=S3cret-probe
+sleep 1
+answer=$(ask 'v1 metrics'; ask 'v1 inventory sections=c2VydmljZXM')
+check 'a failed transient unit is listed' test "$(grep -c '^ aiops-probe.service loaded failed failed$' <<<"$answer")" = 2
+check 'its command line is not' test "${answer#*S3cret}" = "$answer"
+check 'other units keep their description' test "$(grep -c '^ systemd-journald.service .* [A-Z]' <<<"$answer")" = 1
+
+# $work belongs to root alone, so the account cannot reach this filesystem.
+mkdir "$work/disk"
+if truncate -s 16M "$work/image" && mkfs.ext4 -q "$work/image" && mount -o loop "$work/image" "$work/disk"; then
+  check 'a filesystem out of reach is reported' test "$(ask 'v1 metrics' | grep -c "^!df: .*$work/disk")" = 1
+fi
+
+answer=$(ask 'id'); code=$?
+check 'a command is rejected' test "$code" = 64
+check 'a command does not run' test "${answer#*uid=}" = "$answer"
+answer=$(ask '' -tt)
+check 'a terminal session is rejected' test "${answer#*rejected}" != "$answer"
+check 'no port forwarding' test "$("${client[@]}" -W 127.0.0.1:22 aiops-reader@127.0.0.1 </dev/null 2>/dev/null | head -c 4)" = ''
+check 'no sftp' test "$(ask sftp -s | grep -c rejected)" = 1
+check 'requests are audited' test -n "$(journalctl -t aiops-reader --no-pager -n 1 -o cat)"
+bash "$here/install-aiops-reader.sh" --public-key-file "$work/key.pub" --from 192.0.2.10 >/dev/null
+check 'the key is bound to its address' test "$(ask 'v1 metrics' | grep -c 'Permission denied')" = 1
+
+cp /etc/ssh/sshd_config "$work/installed"
+printf 'Match Address 192.0.2.99\n    ForceCommand none\n' >>/etc/ssh/sshd_config
+bash "$here/install-aiops-reader.sh" --public-key-file "$work/key.pub" >/dev/null 2>&1
+check 'an address-dependent block requires --from' test "$?" = 1
+check 'and changes nothing' test "$(tail -n 1 /etc/ssh/sshd_config)" = '    ForceCommand none'
+cat "$work/installed" >/etc/ssh/sshd_config
+
+check 'uninstall' bash "$here/uninstall-aiops-reader.sh"
+check 'sshd_config is as before' cmp /etc/ssh/sshd_config "$work/original"
+check 'nothing is left' test -z "$(ls -d /opt/aiops-reader /etc/aiops-reader /etc/ssh/*aiops* /etc/ssh/sshd_config.d/*aiops* 2>/dev/null)"
+check 'the account is gone' test -z "$(getent passwd aiops-reader)"
+exit "$failed"
