@@ -44,7 +44,8 @@ internal static class Check
             Assert.Fail($"{what}: expected {ToolResult.Text(expected)}, got {ToolResult.Text(actual)}\n{ToolResult.Text(result)}");
     }
 
-    public static void Equal(IEnumerable<string> expected, IEnumerable<string> actual, object? result, [CallerArgumentExpression(nameof(actual))] string what = "")
+    /// <summary>Not an overload of Equal: the compiler prefers the generic one, which compares lists by reference.</summary>
+    public static void List(IEnumerable<string> expected, IEnumerable<string> actual, object? result, [CallerArgumentExpression(nameof(actual))] string what = "")
         => Equal(string.Join(" | ", expected), string.Join(" | ", actual), result, what);
 
     public static void Near(double expected, double? actual, object? result, [CallerArgumentExpression(nameof(actual))] string what = "")
