@@ -46,6 +46,10 @@ readonly keys=/etc/ssh/aiops-reader.authorized_keys
 config=$(readlink -f /etc/ssh/sshd_config)
 [[ -e $config || ! -e /usr/etc/ssh/sshd_config ]] || config=/usr/etc/ssh/sshd_config
 readonly config
+# Where the copies of it go. Nothing is written below /usr, which can be read-only.
+beside=$config
+[[ $config != /usr/etc/* ]] || beside=/etc/ssh/sshd_config
+readonly beside
 readonly dropin=/etc/ssh/sshd_config.d/00-aiops-reader.conf
 readonly begin='# BEGIN aiops-reader, managed by install-aiops-reader.sh'
 readonly end='# END aiops-reader'
@@ -189,7 +193,7 @@ block=$(match_block) && [[ -n $block ]] || die 'cannot create the settings for s
 
 # In the directory of sshd_config, because then the file changes, and changes back, by a
 # rename. Written in place it would be left empty on a full disk, and sshd accepts an empty file.
-backup=$(mktemp -d "$config.aiops-reader.XXXXXX") || die 'mktemp failed'
+backup=$(mktemp -d "$beside.aiops-reader.XXXXXX") || die 'mktemp failed'
 trap 'rm -rf "$backup"' EXIT
 trap 'exit 1' INT TERM HUP
 # Copies keep owner, mode and SELinux label.
@@ -199,7 +203,7 @@ cp -a "$config" "$backup/config" && cp -a "$config" "$backup/new" || die "cannot
 restore() {
   # Without the block a .k5login would admit the service to a normal shell.
   [[ $begins == 1 || -f $backup/dropin ]] || rm -f "$home/.k5login"
-  if mv -f "$backup/config" "$config" &&
+  if { cmp -s "$backup/config" "$config" || mv -f "$backup/config" "$config"; } &&
      if [[ -f $backup/dropin ]]; then mv -f "$backup/dropin" "$dropin"; else rm -f "$dropin"; fi; then
     rm -rf "$backup"
     echo 'The previous sshd configuration was put back.' >&2

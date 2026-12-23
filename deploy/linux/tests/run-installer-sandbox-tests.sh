@@ -191,15 +191,29 @@ mkdir -p "${vendor%/*}/sshd_config.d"
 { echo "Include $root/etc/ssh/sshd_config.d/*.conf"; cat "$config"; } >"$vendor"
 rm "$config"
 cp "$vendor" "$work/before"
+# As on a system whose /usr is read-only.
+for tool in mktemp cp mv; do
+  printf '#!/bin/bash\n[[ ${*: -1} != "%s"/usr/* ]] || { echo "Read-only file system" >&2; exit 1; }\nexec /usr/bin/%s "$@"\n' \
+    "$root" "$tool" >"$work/broken/$tool"
+  chmod +x "$work/broken/$tool"
+done
+echo PermitTunnel >"$work/unknown"
+install_role "${key[@]}"
+check 'SUSE 16, sshd rejects the block: the previous configuration is back' test "$code" = 1 -a ! -e "$dropin" -a "${output/was put back/}" != "$output"
+: >"$work/unknown"
 install_role "${key[@]}"
 check 'SUSE 16: installs' test "$code" = 0
 check 'SUSE 16: the block is there' contains 'Match User aiops-reader' "$dropin"
 check 'SUSE 16: the file of the package is unchanged' cmp -s "$work/before" "$vendor"
 check 'SUSE 16: no file that would take its place' test ! -e "$config"
+echo PermitRootLogin >"$work/unknown"
+uninstall_role
+check 'SUSE 16: a failed removal leaves the block' test "$code" = 1 -a -f "$dropin" -a "${output/was put back/}" != "$output"
+: >"$work/unknown"
 uninstall_role
 check 'SUSE 16: uninstall' test "$code" = 0 -a ! -e "$dropin"
 check 'SUSE 16: the file of the package is still unchanged' cmp -s "$work/before" "$vendor"
-check 'SUSE 16: nothing is left over' test -z "$(ls -d "$vendor".aiops-reader.* 2>/dev/null)"
+check 'SUSE 16: nothing is left over' no_leftovers
 printf '%s\n' "${other[@]}" >"${vendor%/*}/sshd_config.d/50-other.conf"
 install_role "${key[@]}"
 check 'SUSE 16: an address-dependent block of a package is seen' test "$code" = 1
