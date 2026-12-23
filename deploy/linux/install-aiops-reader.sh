@@ -206,7 +206,8 @@ trap restore EXIT
 awk -v b="$begin" -v e="$end" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' \
   "$backup/config" >"$backup/new" || die "cannot prepare $config"
 if $use_dropin; then
-  install -d -m 0755 "${dropin%/*}"
+  # Red Hat ships it readable for root only. An existing directory keeps its mode.
+  [[ -d ${dropin%/*} ]] || install -d -m 0755 "${dropin%/*}"
   printf '%s\n' '# Managed by install-aiops-reader.sh' "$block" >"$dropin" || die "cannot write $dropin"
   chmod 0600 "$dropin"
 else

@@ -174,5 +174,15 @@ uninstall_role
 check 'drop-in: uninstall' test "$code" = 0 -a ! -e "$dropin"
 check 'drop-in: nothing is left over' no_leftovers
 
+# As Red Hat ships it.
+fresh
+mkdir "${dropin%/*}"
+chmod 0700 "${dropin%/*}" 2>/dev/null # not everywhere on Windows
+mode=$(stat -c %a "${dropin%/*}")
+{ echo "Include $root/etc/ssh/sshd_config.d/*.conf"; cat "$work/before"; } >"$config"
+install_role "${key[@]}"
+check 'drop-in: installs into an existing directory' test "$code" = 0 -a -f "$dropin"
+check 'drop-in: the directory keeps its mode' test "$(stat -c %a "${dropin%/*}")" = "$mode"
+
 echo "$passed passed, $failed failed"
 (( failed == 0 ))
