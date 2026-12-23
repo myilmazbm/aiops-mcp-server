@@ -31,5 +31,6 @@ RUN systemctl mask systemd-udevd.service systemd-udev-trigger.service systemd-mo
       systemd-firstboot.service getty.target console-getty.service && \
     systemctl unmask systemd-logind.service
 
-ENV container=docker
+# For run-tests.sh: a tool that is missing now is a package missing above.
+ENV container=docker AIOPS_ALL_TOOLS=yes
 CMD ["/usr/lib/systemd/systemd"]

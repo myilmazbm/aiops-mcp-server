@@ -4,7 +4,8 @@
 #
 # The attack and format tests run a copy of the role whose fixed PATH line points at stub
 # tools, so they also work in Git Bash on Windows. On Linux the unmodified role then runs
-# against the real tools of the machine.
+# against the real tools of the machine. With AIOPS_ALL_TOOLS=yes, as in the containers of the
+# ci workflow, a tool that is not installed there counts as a failure.
 
 set -u -o pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -424,8 +425,9 @@ if [[ $(uname -s) == Linux ]]; then
     has_not "real tools: known options only in $request" "$answer" 'invalid option'
     has_not "real tools: known options only in $request" "$answer" 'unexpected argument' # uutils
     # systemctl and journalctl have nobody to ask in a container without systemd as process 1.
-    equal "real tools: no problem in $request" "$(awk '/^#/ { name = $0 }
-      /^!/ && name !~ /^#(entries|services|timers|failed_units)/ && !/is not installed|Permission denied/ { print name, $0 }' <<<"$answer")" ''
+    equal "real tools: no problem in $request" "$(awk -v all_tools="${AIOPS_ALL_TOOLS-}" '/^#/ { name = $0 }
+      /^!/ && /is not installed/ { if (all_tools == "yes") print name, $0; next }
+      /^!/ && name !~ /^#(entries|services|timers|failed_units)/ && !/Permission denied/ { print name, $0 }' <<<"$answer")" ''
   done
   ask 'v1 metrics' "$role"
   # A process whose name imitates the answer format and contains a parenthesis and a newline.
