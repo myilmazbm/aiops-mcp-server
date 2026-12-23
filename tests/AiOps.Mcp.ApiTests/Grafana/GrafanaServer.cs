@@ -241,12 +241,14 @@ public sealed class GrafanaServer : IAsyncLifetime
     {
         // Newer versions install this plugin after they have started.
         await Eventually.GetAsync(() => _admin!.GetAsync("api/plugins/prometheus/settings"), _ => true, 2 * TwoMinutes, "the Prometheus plugin is installed");
+        // A range as in the panels: it ends at the last full step, so for up to 15 seconds it does not
+        // have the first value yet, which an instant query already returns.
         await Eventually.GetAsync(
             () => _admin!.PostAsync("api/ds/query", new
             {
                 from = "now-5m",
                 to = "now",
-                queries = new[] { new { refId = "A", datasource = new { uid = "prometheus" }, expr = "up", instant = true } },
+                queries = new[] { new { refId = "A", datasource = new { uid = "prometheus" }, expr = "up", range = true, instant = false, intervalMs = 15000, maxDataPoints = 100 } },
             }),
             answer => answer.GetRawText().Contains("localhost:9090", StringComparison.Ordinal), TwoMinutes, "Prometheus has scraped itself");
     }
