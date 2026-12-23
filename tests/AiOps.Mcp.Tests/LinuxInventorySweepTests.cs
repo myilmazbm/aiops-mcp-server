@@ -95,6 +95,26 @@ public class LinuxInventorySweepTests
     }
 
     [Fact]
+    public async Task No_more_servers_are_contacted_at_once_than_configured()
+    {
+        var (running, most) = (0, 0);
+        _executor.InvokeAsync(Arg.Any<string>(), Arg.Any<LinuxRequest>(), Arg.Any<CancellationToken>()).Returns(async _ =>
+        {
+            lock (_calls)
+                most = Math.Max(most, ++running);
+            await Task.Delay(20);
+            lock (_calls)
+                running--;
+            return Failed(ServerCallStatus.Unreachable, "timeout");
+        });
+        var options = new LinuxOptions { Servers = [.. Enumerable.Range(0, 12).Select(i => $"lnx{i}")], KnownHostsFile = @"C:\known_hosts", MaxConcurrency = 3 };
+
+        await new LinuxInventorySweep(_executor, _repository, _indexer, Options.Create(options), _log).SweepOnceAsync(default);
+
+        Assert.Equal((12, 3), (_executor.ReceivedCalls().Count(), most));
+    }
+
+    [Fact]
     public async Task More_rows_than_the_tool_returns_are_stored()
     {
         var packages = Enumerable.Range(0, 1200).Select(i => $" p{i:0000}\t1\tx\ty\t\t");

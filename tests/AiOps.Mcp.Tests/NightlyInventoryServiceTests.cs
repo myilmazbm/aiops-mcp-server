@@ -3,6 +3,7 @@ using AiOps.Contracts;
 using AiOps.Mcp.Inventory;
 using AiOps.Mcp.Remoting;
 using AiOps.Mcp.Tools.Linux;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -175,6 +176,10 @@ public class NightlyInventoryServiceTests
     }
 
     // --- Windows and Linux together ---
+
+    [Fact]
+    public void The_run_is_started_with_the_host()
+        => Assert.Contains(new ServiceCollection().AddInventory(new ConfigurationBuilder().Build()), s => s.ImplementationType == typeof(NightlyInventoryService));
 
     [Theory]
     [InlineData(false, false, true, false)]
