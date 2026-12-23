@@ -31,6 +31,9 @@ public class LinuxSummaryBuilderTests
             Service("user@.service", "static", "dead"), Service("user@1000.service", null),
             Service("sshd@.service", "static", "dead"), Service("sshd@3-192.0.2.1:22-192.0.2.9:50122.service", null),
             Service("run-r12ab.service", "transient"), Service("dbus.service", "static"),
+            // Started by its socket, stopped when idle; and a template with an enabled instance.
+            Service("sssd-kcm.service", "indirect"),
+            Service("openvpn-server@.service", "indirect", "dead"), Service("openvpn-server@office.service", null),
         ],
         Ports =
         [
@@ -55,7 +58,7 @@ public class LinuxSummaryBuilderTests
             server: lnx01.contoso.local (Linux)
             os: Oracle Linux Server 8.10; kernel 5.15.0-206.el8uek.x86_64; x86_64; virtualization microsoft; Microsoft Corporation Virtual Machine
             listening ports: 22 (sshd); 53/udp (named); 443 (nginx); 8080 (app); 9000
-            running services: chronyd; nginx; postgresql@16-main; sshd
+            running services: chronyd; nginx; openvpn-server@office; postgresql@16-main; sshd
             timers: logrotate
             software: 2 packages
             packages: bash; nginx
@@ -68,7 +71,7 @@ public class LinuxSummaryBuilderTests
         var later = Server with
         {
             Os = Server.Os! with { BootTime = DateTimeOffset.UtcNow, RebootRequired = true },
-            Services = Server.Services!.Where(s => !s.Name.StartsWith("user@1000", StringComparison.Ordinal))
+            Services = Server.Services!.Where(s => !s.Name.StartsWith("user@1000", StringComparison.Ordinal) && s.Name != "sssd-kcm.service")
                 .Append(Service("user@1001.service", null)).Append(Service("sshd@4-192.0.2.1:22-192.0.2.7:40000.service", null))
                 .Append(Service("run-u7.service", "transient")).Reverse().ToList(),
             Ports = Server.Ports!.Where(p => p.Port is not (6010 or 45123 or 8080))

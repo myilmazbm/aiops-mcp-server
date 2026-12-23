@@ -53,8 +53,10 @@ public static class LinuxSummaryBuilder
                 .ToDictionary(s => s.Name, s => s.StartType, StringComparer.Ordinal);
             // The start type tells services from the instances that systemd creates per session,
             // per connection or for a command; those are static, transient or without a unit file.
+            // An indirect service is started by its socket and may stop when idle. An indirect
+            // template is one with an enabled instance.
             AppendList(text, "running services", services
-                .Where(s => s.SubState == "running"
+                .Where(s => s.SubState == "running" && s.StartType != "indirect"
                     && (s.StartType ?? startTypes.GetValueOrDefault(Template(s.Name))) is not (null or "static" or "transient"))
                 .Select(s => WithoutSuffix(s.Name, ".service")).Order(StringComparer.Ordinal), 120);
         }
