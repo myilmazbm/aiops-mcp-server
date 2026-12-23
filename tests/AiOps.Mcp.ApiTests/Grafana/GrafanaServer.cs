@@ -239,7 +239,7 @@ public sealed class GrafanaServer : IAsyncLifetime
 
     private async Task WaitForPrometheusAsync()
     {
-        // Newer versions install this plugin after they have started.
+        // Some versions install this plugin after they have started.
         await Eventually.GetAsync(() => _admin!.GetAsync("api/plugins/prometheus/settings"), _ => true, 2 * TwoMinutes, "the Prometheus plugin is installed");
         // A range as in the panels: it ends at the last full step, so for up to 15 seconds it does not
         // have the first value yet, which an instant query already returns.

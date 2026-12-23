@@ -145,6 +145,7 @@ jobs:
 
       # Prometheus scrapes itself, which is all the tests need. One attempt per evaluation: the
       # rule that fails on purpose would otherwise be tried again for a while before it reports.
+      # Grafana 13 would replace a plugin by a newer version while the tests use it.
       - name: Start Grafana
         run: |
           GF_SECURITY_ADMIN_PASSWORD=$(openssl rand -hex 24)
@@ -157,6 +158,7 @@ jobs:
           docker run --detach --name grafana --network aiops --publish 127.0.0.1:3000:3000 \
             --env GF_SECURITY_ADMIN_PASSWORD --env GF_UNIFIED_ALERTING_MAX_ATTEMPTS=1 \
             --env GF_ANALYTICS_REPORTING_ENABLED=false --env GF_ANALYTICS_CHECK_FOR_UPDATES=false \
+            --env GF_PLUGINS_PREINSTALL_AUTO_UPDATE=false \
             --volume "$files/provisioning:/etc/grafana/provisioning:ro" --volume "$files/dashboards:/var/lib/grafana-dashboards:ro" "$IMAGE"
 
       - name: Test
