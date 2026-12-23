@@ -425,8 +425,10 @@ if [[ $(uname -s) == Linux ]]; then
     has_not "real tools: known options only in $request" "$answer" 'invalid option'
     has_not "real tools: known options only in $request" "$answer" 'unexpected argument' # uutils
     # systemctl and journalctl have nobody to ask in a container without systemd as process 1.
-    equal "real tools: no problem in $request" "$(awk -v all_tools="${AIOPS_ALL_TOOLS-}" '/^#/ { name = $0 }
+    # There an old lsblk also sees the LVM volumes of the host, but not their devices.
+    equal "real tools: no problem in $request" "$(awk -v all_tools="${AIOPS_ALL_TOOLS-}" -v container="${container-}" '/^#/ { name = $0 }
       /^!/ && /is not installed/ { if (all_tools == "yes") print name, $0; next }
+      container != "" && /^!(lsblk: dm-[0-9]+: failed to get device path ?)+$/ { next }
       /^!/ && name !~ /^#(entries|services|timers|failed_units)/ && !/Permission denied/ { print name, $0 }' <<<"$answer")" ''
   done
   ask 'v1 metrics' "$role"
