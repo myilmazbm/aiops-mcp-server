@@ -11,20 +11,7 @@ namespace AiOps.Mcp.Inventory;
 public sealed class InventoryDatabase(IOptions<InventoryOptions> options, ILogger<InventoryDatabase> logger)
 {
     private readonly string? _connectionString = options.Value.SqlConnectionString;
-
-    private readonly SemaphoreSlim _migrationGate = new(1, 1);
-    private volatile bool _migrated;
-
-    /// <summary>
-    /// How long a failed migration is remembered. DbUp's check and upgrade are synchronous and
-    /// each opens its own connection, so without this every server in the nightly sweep would
-    /// retry the whole migration behind the gate: with the database down, 500 servers pay the
-    /// connect timeout one after another and a sweep that should fail in seconds runs for hours.
-    /// </summary>
-    private static readonly TimeSpan MigrationFailureCooldown = TimeSpan.FromMinutes(1);
-
-    private DateTimeOffset _migrationFailedAt = DateTimeOffset.MinValue;
-    private Exception? _migrationFailure;
+    private readonly MigrationGate _migration = new(() => Migrate(options.Value.SqlConnectionString!, logger), TimeProvider.System);
 
     public bool Configured => !string.IsNullOrEmpty(_connectionString);
 
@@ -34,7 +21,7 @@ public sealed class InventoryDatabase(IOptions<InventoryOptions> options, ILogge
         if (!Configured)
             throw new InvalidOperationException("Inventory:SqlConnectionString is not configured.");
 
-        await EnsureMigratedAsync(cancellationToken).ConfigureAwait(false);
+        await _migration.EnsureAsync(cancellationToken).ConfigureAwait(false);
 
         var connection = new SqlConnection(_connectionString);
         try
@@ -49,53 +36,25 @@ public sealed class InventoryDatabase(IOptions<InventoryOptions> options, ILogge
         }
     }
 
-    private async Task EnsureMigratedAsync(CancellationToken cancellationToken)
+    private static void Migrate(string connectionString, ILogger logger)
     {
-        if (_migrated)
+        var upgrader = DeployChanges.To
+            .SqlDatabase(connectionString)
+            .WithScriptsEmbeddedInAssembly(
+                typeof(InventoryDatabase).Assembly,
+                name => name.Contains(".Db.Scripts.", StringComparison.Ordinal))
+            .WithTransactionPerScript()
+            .LogToNowhere()
+            .Build();
+
+        if (!upgrader.IsUpgradeRequired())
             return;
 
-        await _migrationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (_migrated)
-                return;
+        var result = upgrader.PerformUpgrade();
+        if (!result.Successful)
+            throw new InvalidOperationException("Inventory schema migration failed.", result.Error);
 
-            // Inside the gate so the cooldown is read and written consistently.
-            if (_migrationFailure is { } recent && DateTimeOffset.UtcNow - _migrationFailedAt < MigrationFailureCooldown)
-                throw new InvalidOperationException(
-                    "Inventory schema migration failed recently and is in cooldown; not retried for every server.", recent);
-
-            var upgrader = DeployChanges.To
-                .SqlDatabase(_connectionString)
-                .WithScriptsEmbeddedInAssembly(
-                    typeof(InventoryDatabase).Assembly,
-                    name => name.Contains(".Db.Scripts.", StringComparison.Ordinal))
-                .WithTransactionPerScript()
-                .LogToNowhere()
-                .Build();
-
-            if (upgrader.IsUpgradeRequired())
-            {
-                var result = upgrader.PerformUpgrade();
-                if (!result.Successful)
-                    throw new InvalidOperationException("Inventory schema migration failed.", result.Error);
-
-                logger.LogInformation("Applied {Count} inventory schema migration(s)", result.Scripts.Count());
-            }
-
-            _migrated = true;
-            _migrationFailure = null;
-        }
-        catch (Exception ex)
-        {
-            _migrationFailure = ex;
-            _migrationFailedAt = DateTimeOffset.UtcNow;
-            throw;
-        }
-        finally
-        {
-            _migrationGate.Release();
-        }
+        logger.LogInformation("Applied {Count} inventory schema migration(s)", result.Scripts.Count());
     }
 }
 
