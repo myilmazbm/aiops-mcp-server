@@ -19,13 +19,29 @@ public sealed class PsSessionPool(
     private readonly int _maxSessions = Math.Max(1, options.Value.MaxSessions);
     private readonly Lock _gate = new();
     private readonly Dictionary<string, ServerSlot> _slots = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<Task> _closing = [];
     private long _clock;
     private bool _disposed;
+
+    /// <summary>
+    /// How many commands of one server may still be running after their callers stopped waiting.
+    /// Some cannot be stopped (a scan of a large event log, a hung WMI query), and every new
+    /// attempt would start one more beside them. One is allowed, so that it does not lock out
+    /// everything else and a server that was frozen is found again as soon as it is back.
+    /// </summary>
+    private const int MaxUnfinished = 2;
+
+    /// <summary>When to stop waiting for such a command and just close its session.</summary>
+    private static readonly TimeSpan UnfinishedLimit = TimeSpan.FromHours(1);
+
+    private static readonly TimeSpan ShutdownGrace = TimeSpan.FromSeconds(2);
 
     private sealed class ServerSlot
     {
         public SemaphoreSlim Mutex { get; } = new(1, 1);
         public Runspace? Runspace;
+        /// <summary>Abandoned commands, each until its session is closed. Under the mutex.</summary>
+        public List<Task> Unfinished { get; } = [];
         public long LastUsed;
         /// <summary>Set under the pool gate while holding the mutex; a waiter seeing it must re-acquire a slot.</summary>
         public bool Evicted;
@@ -36,6 +52,8 @@ public sealed class PsSessionPool(
     /// <paramref name="workTimeout"/> is armed only AFTER the session is acquired and opened —
     /// queuing behind another call on the single per-server session does not consume the work
     /// budget, so a healthy-but-busy server is never misreported as timed out.
+    /// The caller waits no longer than that, whether or not <paramref name="work"/> reacts to its
+    /// token: a frozen server answers no stop request either.
     /// </summary>
     public Task<T> UseSessionAsync<T>(
         string server,
@@ -71,18 +89,31 @@ public sealed class PsSessionPool(
                     CloseInBackground(Detach(slot), server);
                     using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     connectCts.CancelAfter(TimeSpan.FromSeconds(_options.OpenTimeoutSeconds));
+                    await WaitForUnfinishedAsync(slot, connectCts.Token, cancellationToken).ConfigureAwait(false);
                     slot.Runspace = await ConnectAsync(server, endpointName, connectCts.Token).ConfigureAwait(false);
                     logger.LogDebug("Opened session to {Server} ({Endpoint})", server, endpointName);
                 }
 
                 // The work timeout is armed only now — after the session is held AND open.
-                using var workCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                var workCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 if (workTimeout > TimeSpan.Zero)
                     workCts.CancelAfter(workTimeout);
 
+                var running = RunAsync(slot.Runspace, workCts.Token);
                 try
                 {
-                    return await work(slot.Runspace, workCts.Token).ConfigureAwait(false);
+                    return await running.WaitAsync(workCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!running.IsCompleted)
+                {
+                    // This runs inside the cancellation, ahead of the callback that asks the
+                    // command to stop. Let go of the thread, or that waits for our caller.
+                    await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+
+                    // Closing the session now would hide whether the command has ended there.
+                    if (Detach(slot) is { } runspace)
+                        slot.Unfinished.Add(Track(CloseAfterAsync(running, runspace, server)));
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -102,12 +133,71 @@ public sealed class PsSessionPool(
 
                     throw;
                 }
+                finally
+                {
+                    // Not before the command has ended: it still holds the token.
+                    _ = running.ContinueWith(
+                        t =>
+                        {
+                            _ = t.Exception; // observed, also when nobody waits any more
+                            workCts.Dispose();
+                        },
+                        CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                }
             }
             finally
             {
                 slot.Mutex.Release();
             }
         }
+
+        async Task<T> RunAsync(Runspace runspace, CancellationToken token) => await work(runspace, token).ConfigureAwait(false);
+    }
+
+    /// <summary>Within the time for opening a session, because that is what it delays.</summary>
+    private static async Task WaitForUnfinishedAsync(ServerSlot slot, CancellationToken connectToken, CancellationToken cancellationToken)
+    {
+        slot.Unfinished.RemoveAll(t => t.IsCompleted);
+        if (slot.Unfinished.Count < MaxUnfinished)
+            return;
+
+        try
+        {
+            await Task.WhenAny(slot.Unfinished).WaitAsync(connectToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("Earlier commands that ran into the time limit are still running on this server");
+        }
+    }
+
+    private async Task CloseAfterAsync(Task running, Runspace runspace, string server)
+    {
+        try
+        {
+            await running.WaitAsync(UnfinishedLimit).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Command on {Server} ended after its time limit", server);
+        }
+
+        await Task.Run(() => Close(runspace, server)).ConfigureAwait(false);
+    }
+
+    /// <summary>Lets Dispose wait for work that no caller waits for any more.</summary>
+    private Task Track(Task task)
+    {
+        lock (_gate)
+            _closing.Add(task);
+        _ = task.ContinueWith(
+            t =>
+            {
+                lock (_gate)
+                    _closing.Remove(t);
+            },
+            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return task;
     }
 
     /// <summary>
@@ -157,7 +247,7 @@ public sealed class PsSessionPool(
         if (victims.Count == 0)
             return;
 
-        _ = Task.Run(() =>
+        Track(Task.Run(() =>
         {
             foreach (var (key, slot) in victims)
             {
@@ -177,7 +267,7 @@ public sealed class PsSessionPool(
                     slot.Mutex.Release();
                 }
             }
-        });
+        }));
     }
 
     private ServerSlot GetSlot(string server)
@@ -238,6 +328,13 @@ public sealed class PsSessionPool(
 
                 if (slot.Mutex.Wait(0))
                 {
+                    // A new slot would know nothing of the commands that are still running there.
+                    if (slot.Unfinished.Exists(t => !t.IsCompleted))
+                    {
+                        slot.Mutex.Release();
+                        continue;
+                    }
+
                     victim = slot;
                     victimKey = key;
                     break;
@@ -266,20 +363,20 @@ public sealed class PsSessionPool(
 
     private void CloseInBackground(Runspace? runspace, string server)
     {
-        if (runspace is null)
-            return;
+        if (runspace is not null)
+            Track(Task.Run(() => Close(runspace, server)));
+    }
 
-        _ = Task.Run(() =>
+    private void Close(Runspace runspace, string server)
+    {
+        try
         {
-            try
-            {
-                runspace.Dispose();
-            }
-            catch (Exception ex)
-            {
-                logger.LogDebug(ex, "Closing session to {Server} failed", server);
-            }
-        });
+            runspace.Dispose();
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Closing session to {Server} failed", server);
+        }
     }
 
     private static void DropRunspace(ServerSlot slot)
@@ -314,7 +411,7 @@ public sealed class PsSessionPool(
         var abandoned = 0;
         foreach (var slot in slots)
         {
-            var acquired = slot.Mutex.Wait(TimeSpan.FromSeconds(2));
+            var acquired = slot.Mutex.Wait(ShutdownGrace);
             slot.Evicted = true;
             if (acquired)
             {
@@ -326,6 +423,14 @@ public sealed class PsSessionPool(
                 abandoned++;
             }
         }
+
+        // The callers of these have gone already, usually because of the same shutdown. Without
+        // the wait the process could end before the stop and the close are sent.
+        Task[] closing;
+        lock (_gate)
+            closing = [.. _closing];
+        Task.WaitAll(closing, ShutdownGrace);
+        abandoned += closing.Count(t => !t.IsCompleted);
 
         // A slot still busy after the grace period keeps its runspace: yanking it out from
         // under a live pipeline is worse. The shell then survives on the target until WinRM's

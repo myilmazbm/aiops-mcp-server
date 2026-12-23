@@ -20,7 +20,7 @@ public sealed class InventoryCollector(IRemoteExecutor executor)
     private const string UninstallKey32 = @"HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*";
     private const string GpoHistoryKey = @"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History\*\*";
 
-    public sealed record SectionOutcome(string Section, string? Error, bool Truncated, bool Unreachable);
+    public sealed record SectionOutcome(string Section, string? Error, bool Truncated, bool Unreachable, bool TimedOut = false);
 
     public sealed record CollectResult(InventorySnapshot Snapshot, IReadOnlyList<SectionOutcome> Outcomes);
 
@@ -123,8 +123,10 @@ public sealed class InventoryCollector(IRemoteExecutor executor)
     {
         var call = await executor.InvokeAsync(server, command, cancellationToken).ConfigureAwait(false);
 
+        // A section that takes too long is not a dead server: the others are still worth asking
+        // for. If it is one after all, the next section finds out while it opens its session.
         if (call.Status == ServerCallStatus.Unreachable)
-            return (null, new SectionOutcome(section, call.Error ?? "unreachable", Truncated: false, Unreachable: true));
+            return (null, new SectionOutcome(section, call.Error ?? "unreachable", Truncated: false, Unreachable: !call.TimedOut, TimedOut: call.TimedOut));
 
         // Partial output with errors is normal (e.g. a missing WOW6432Node hive); only a
         // completely empty failed call counts as a section failure.

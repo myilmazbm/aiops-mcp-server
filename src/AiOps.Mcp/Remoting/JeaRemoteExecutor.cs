@@ -19,10 +19,12 @@ public sealed class JeaRemoteExecutor(
         // The pool arms the per-server timeout only after the session is acquired and passes
         // it as workToken, so queue time doesn't count against it.
         var endpoint = command.Endpoint ?? _options.JeaEndpointName;
+        var started = false;
         try
         {
             var result = await pool.UseSessionAsync(server, endpoint, async (runspace, workToken) =>
             {
+                started = true;
                 using var ps = PowerShell.Create();
                 ps.Runspace = runspace;
                 for (var stage = command; stage is not null; stage = stage.Pipe)
@@ -35,23 +37,10 @@ public sealed class JeaRemoteExecutor(
                     }
                 }
 
+                // Only a request: neither a frozen server nor every cmdlet reacts to it. The pool
+                // ends the wait at the limit, whatever becomes of this.
                 await using var registration = workToken.Register(() => ps.BeginStop(null, null));
-                List<PSObject> output;
-                try
-                {
-                    output = (await ps.InvokeAsync().ConfigureAwait(false)).ToList();
-                }
-                catch (PipelineStoppedException)
-                {
-                    // Our registration is the only stop source: either the caller cancelled
-                    // or the per-server timeout fired.
-                    cancellationToken.ThrowIfCancellationRequested();
-                    throw new TimeoutException(TimeoutMessage());
-                }
-
-                cancellationToken.ThrowIfCancellationRequested();
-                if (workToken.IsCancellationRequested)
-                    throw new TimeoutException(TimeoutMessage());
+                var output = (await ps.InvokeAsync().ConfigureAwait(false)).ToList();
 
                 if (ps.HadErrors && ps.Streams.Error.Count > 0)
                 {
@@ -74,15 +63,20 @@ public sealed class JeaRemoteExecutor(
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            // TimeoutException (work) or an OCE from the pool's connect-budget both mean the
-            // per-server window elapsed, not a caller cancellation.
-            var timedOut = ex is TimeoutException || ex is OperationCanceledException;
-            var result = Classify(server, ex, timedOut);
+            var result = Classify(server, ex);
+            if (ex is OperationCanceledException)
+            {
+                // Not by the caller, so one of the two limits of the pool.
+                result = result with
+                {
+                    Error = started ? $"No response within {_options.PerServerTimeoutSeconds} s" : $"No session within {_options.OpenTimeoutSeconds} s",
+                    TimedOut = started,
+                };
+            }
+
             LogCall(server, command, stopwatch, result);
             return result;
         }
-
-        string TimeoutMessage() => $"No response within {_options.PerServerTimeoutSeconds} s";
     }
 
     public Task<IReadOnlyList<ServerCallResult>> InvokeManyAsync(
@@ -92,12 +86,9 @@ public sealed class JeaRemoteExecutor(
             server => InvokeAsync(server, command, cancellationToken),
             cancellationToken);
 
-    private static ServerCallResult Classify(string server, Exception ex, bool timedOut)
+    private static ServerCallResult Classify(string server, Exception ex)
     {
-        var unreachable = timedOut
-            || ex is TimeoutException
-            || ex is PSRemotingTransportException
-            || ex is OperationCanceledException;
+        var unreachable = ex is TimeoutException or PSRemotingTransportException or OperationCanceledException;
 
         return new ServerCallResult
         {

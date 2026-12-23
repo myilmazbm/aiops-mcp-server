@@ -43,6 +43,11 @@ public sealed record ServerCallResult
     public string? Error { get; init; }
     /// <summary>PowerShell FullyQualifiedErrorId of the first error, when available.</summary>
     public string? ErrorId { get; init; }
+    /// <summary>
+    /// The session was open and the command did not end in time: a slow command or a server that
+    /// has just frozen. The next call shows which, because it has to open a new session.
+    /// </summary>
+    public bool TimedOut { get; init; }
 }
 
 public interface IRemoteExecutor

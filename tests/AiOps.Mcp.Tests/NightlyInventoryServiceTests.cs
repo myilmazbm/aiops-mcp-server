@@ -135,6 +135,52 @@ public class NightlyInventoryServiceTests
     }
 
     [Fact]
+    public async Task A_server_with_one_slow_section_is_stored_without_it()
+    {
+        _executor.InvokeAsync(Arg.Any<string>(), Arg.Any<RemoteCommand>(), Arg.Any<CancellationToken>())
+            .Returns(call => call.Arg<RemoteCommand>().CommandName == FleetCommands.GetHotFix
+                ? new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Unreachable, TimedOut = true }
+                : new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Ok });
+
+        await CreateService("srv1").SweepOnceAsync(CancellationToken.None);
+
+        // The repository keeps the earlier rows of a section that is null.
+        await _repository.Received(1).UpsertAsync(
+            Arg.Is<InventorySnapshot>(s => s.Hotfix == null && s.Services != null && s.Tasks != null), Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(false)] // goes away after the first section
+    [InlineData(true)] // answers nothing in time
+    public async Task A_server_that_stops_answering_keeps_what_is_stored_and_indexed(bool slow)
+    {
+        _executor.InvokeAsync(Arg.Any<string>(), Arg.Any<RemoteCommand>(), Arg.Any<CancellationToken>())
+            .Returns(call => !slow && call.Arg<RemoteCommand>().CommandName == FleetCommands.GetService
+                ? new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Ok }
+                : new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Unreachable, TimedOut = slow });
+
+        await CreateService("srv1").SweepOnceAsync(CancellationToken.None);
+
+        await _repository.DidNotReceiveWithAnyArgs().UpsertAsync(default!, default);
+        await _indexer.DidNotReceiveWithAnyArgs().IndexAsync(default(InventorySnapshot)!, default);
+    }
+
+    [Fact]
+    public async Task A_night_that_does_not_end_is_given_up()
+    {
+        _executor.InvokeAsync(Arg.Any<string>(), Arg.Any<RemoteCommand>(), Arg.Any<CancellationToken>())
+            .Returns(new TaskCompletionSource<ServerCallResult>().Task);
+        var service = CreateService("srv1");
+
+        await service.RunNightAsync(TimeSpan.FromMilliseconds(100), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+
+        // The end of the service is still told apart from that.
+        using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => service.RunNightAsync(TimeSpan.FromHours(1), stop.Token).WaitAsync(TimeSpan.FromSeconds(30)));
+    }
+
+    [Fact]
     public async Task One_servers_sql_failure_does_not_abort_the_sweep()
     {
         SetupExecutor(_ => new ServerCallResult { Server = "x", Status = ServerCallStatus.Ok });

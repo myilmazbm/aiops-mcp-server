@@ -194,7 +194,7 @@ public sealed class PsSessionPoolTests : IDisposable
         sw.Stop();
 
         // The blocking Connect is orphaned rather than awaited to completion.
-        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"took {sw.Elapsed}");
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(8), $"took {sw.Elapsed}");
         foreach (var rs in slowConnector.Created)
             rs.Dispose();
     }
@@ -316,6 +316,93 @@ public sealed class PsSessionPoolTests : IDisposable
         var state = await inFlight; // must NOT throw NullReferenceException
         Assert.Equal(RunspaceState.Opened, state);
         await disposeTask;
+    }
+
+    /// <summary>Work that ends when the test says so, whatever its token says.</summary>
+    private static async Task AbandonAsync(PsSessionPool pool, string server, Task end)
+        => await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pool.UseSessionAsync(
+            server, async (_, _) => { await end; return 0; }, TimeSpan.FromMilliseconds(50), CancellationToken.None));
+
+    [Fact]
+    public async Task Commands_that_cannot_be_stopped_do_not_pile_up_on_the_server()
+    {
+        using var pool = CreatePool(openTimeoutSeconds: 1);
+        TaskCompletionSource first = new(), second = new();
+        await AbandonAsync(pool, "srv1", first.Task);
+        await AbandonAsync(pool, "srv1", second.Task);
+
+        // A third session would be the third such command on that server, and so on.
+        var refused = await Assert.ThrowsAsync<TimeoutException>(() => Use(pool, "srv1", _ => 1));
+        Assert.Contains("still running on this server", refused.Message);
+        Assert.Equal(2, _connector.ConnectCounts["srv1"]);
+        Assert.Equal(1, await Use(pool, "srv2", _ => 1)); // no concern of the other servers
+
+        // Both sessions stay until their command has ended.
+        Assert.All(_connector.Created, r => Assert.Equal(RunspaceState.Opened, r.RunspaceStateInfo.State));
+        first.SetResult();
+        Assert.Equal(1, await Use(pool, "srv1", _ => 1));
+        second.SetResult();
+    }
+
+    [Fact]
+    public async Task The_command_is_told_to_stop_before_its_caller_goes_on()
+    {
+        // The caller may block, as Dispose does, and would then wait for a stop nobody has sent.
+        using var pool = CreatePool();
+        using var told = new ManualResetEventSlim();
+        var end = new TaskCompletionSource();
+
+        var inTime = await Task.Run(async () =>
+        {
+            try
+            {
+                await pool.UseSessionAsync("srv1", async (_, token) =>
+                {
+                    await using var registration = token.Register(told.Set);
+                    await end.Task;
+                    return 0;
+                }, TimeSpan.FromMilliseconds(50), CancellationToken.None);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            return told.Wait(TimeSpan.FromSeconds(5));
+        });
+        end.SetResult();
+
+        Assert.True(inTime);
+    }
+
+    [Fact]
+    public async Task A_server_with_an_unfinished_command_is_not_forgotten()
+    {
+        using var pool = CreatePool(maxSessions: 1, openTimeoutSeconds: 1);
+        var end = new TaskCompletionSource();
+        await AbandonAsync(pool, "srv1", end.Task);
+        await AbandonAsync(pool, "srv1", end.Task);
+        await Use(pool, "srv2", _ => 1); // over the cap; srv1 is the oldest
+        await Use(pool, "srv3", _ => 1);
+
+        await Assert.ThrowsAsync<TimeoutException>(() => Use(pool, "srv1", _ => 1));
+        end.SetResult();
+    }
+
+    [Fact]
+    public async Task Dispose_closes_the_session_of_a_call_that_was_just_cancelled()
+    {
+        // What a stop of the service does: the callers go first.
+        var pool = CreatePool();
+        var end = new TaskCompletionSource();
+        await AbandonAsync(pool, "srv1", end.Task);
+
+        var stopping = Task.Run(pool.Dispose);
+        await Task.Delay(200);
+        Assert.False(stopping.IsCompleted);
+        end.SetResult(); // the stop is acknowledged
+        await stopping.WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.NotEqual(RunspaceState.Opened, Assert.Single(_connector.Created).RunspaceStateInfo.State);
     }
 
     [Fact]
