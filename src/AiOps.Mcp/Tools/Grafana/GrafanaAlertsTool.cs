@@ -196,7 +196,7 @@ public static partial class GrafanaAlertsTool
     private static string? Cut(string? text) => string.IsNullOrEmpty(text) ? null : TextUtil.Truncate(text, MaxAnnotationLength);
 
     /// <summary>Go's zero time stands for "not active".</summary>
-    private static DateTimeOffset? ParseTime(string? value)
+    internal static DateTimeOffset? ParseTime(string? value)
         => DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var time) && time.Year > 1
             ? time.ToUniversalTime()
             : null;

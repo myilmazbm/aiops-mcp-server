@@ -13,7 +13,7 @@ public class ScomWebhookHandlerTests
     private readonly AlertsOptions _options = new();
     private AlertQueue _queue = null!;
 
-    private async Task<(int StatusCode, ScomAlert? Queued)> Post(
+    private async Task<(int StatusCode, MonitoringAlert? Queued)> Post(
         string body, string? remoteIp = "10.0.0.5", long? contentLength = null)
     {
         _queue = new AlertQueue(Options.Create(_options), NullLogger<AlertQueue>.Instance);
@@ -29,7 +29,7 @@ public class ScomWebhookHandlerTests
 
         var statusCode = ((Microsoft.AspNetCore.Http.IStatusCodeHttpResult)result).StatusCode!.Value;
 
-        ScomAlert? queued = null;
+        MonitoringAlert? queued = null;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
         if (statusCode == StatusCodes.Status202Accepted)
         {
