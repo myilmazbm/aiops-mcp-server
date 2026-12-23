@@ -351,11 +351,20 @@ public sealed class ZabbixServer : IAsyncLifetime
         await EventAsync("done", "has recovered", e => Text(e, "r_eventid") is not (null or "0"));
 
         await Task.WhenAll(
-            _preparations.RunAsync(Preparation.Updates, UpdateDiskAsync),
-            _preparations.RunAsync(Preparation.Suppression, SuppressAsync),
-            _preparations.RunAsync(Preparation.Ranking, RankAsync),
+            AcknowledgeAsync(),
             _preparations.RunAsync(Preparation.FailingItem, BreakItemAsync),
             _preparations.RunAsync(Preparation.Maintenance, StartMaintenanceAsync));
+    }
+
+    /// <summary>
+    /// One after the other: while a new database has no acknowledgement yet, requests at the same time
+    /// all create the row that counts them, and all but one fail with a database error.
+    /// </summary>
+    private async Task AcknowledgeAsync()
+    {
+        await _preparations.RunAsync(Preparation.Updates, UpdateDiskAsync);
+        await _preparations.RunAsync(Preparation.Suppression, SuppressAsync);
+        await _preparations.RunAsync(Preparation.Ranking, RankAsync);
     }
 
     private async Task RaiseAsync(string alarm)
