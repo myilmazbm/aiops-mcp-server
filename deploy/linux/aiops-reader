@@ -1,0 +1,538 @@
+#!/bin/bash -p
+#
+# aiops-reader - the read-only role behind the Linux tools of the AIOps MCP server.
+#
+# sshd runs this file as ForceCommand for the unprivileged account aiops-reader. It is the
+# security boundary, the counterpart of the JEA role capability on Windows: whatever the MCP
+# server (or whoever stole its key) sends, only the operations below can happen. It uses no
+# sudo, writes no file and starts no shell.
+#
+# Request (SSH_ORIGINAL_COMMAND):   v1 <operation> key=<base64url> key=<base64url> ...
+#   logs        since, until (Unix seconds), max; optional unit, priority (0-7), text
+#   metrics     no keys
+#   inventory   sections (os,services,software,ports,disks,network,timers); optional name
+#
+# Answer: a line "aiops-reader 1", then sections, then a line ".". A line starting with
+#   #  opens a section        (space)  is one line of raw tool output
+#   !  says why the section is incomplete      ~  says that rows were cut off
+# Tool output always carries the leading space, so no log message or process name can forge
+# the other lines. A missing final "." means the total size limit cut the answer.
+#
+# Exit codes: 0 answered (problems are reported per section), 64 request rejected.
+# Every request is written to the system log (tag aiops-reader, facility authpriv). The
+# operation logs leaves these entries out; read them on the server: journalctl -t aiops-reader
+#
+# Requires bash 4.2, coreutils, awk. Here-strings and here-documents are avoided on purpose:
+# bash before 5.1 writes them to temporary files.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LC_ALL=C
+# Tools print dates in the local zone; UTC makes them unambiguous for the parser.
+TZ=UTC
+export PATH LC_ALL TZ
+set -f -u -o pipefail
+umask 077
+exec </dev/null
+
+readonly MAX_REQUEST=4096
+readonly MAX_ANSWER=2097152
+readonly MAX_ROWS=5000
+# Seconds for all tools together, below the 30 s after which the MCP server gives up: a slow
+# section is then reported as such instead of costing the whole answer.
+readonly BUDGET=25
+readonly TOP_PROCESSES=10
+SECONDS=0
+
+# ---- running tools --------------------------------------------------------------------------
+
+# run SECONDS TOOL [ARGUMENT...]: the only way a tool is started. The environment is empty
+# except for what is set above.
+run() {
+  local limit=$1 left=$(( BUDGET - SECONDS )) code=0
+  shift
+  if ! command -v "$1" >/dev/null; then
+    echo "$1 is not installed" >&2
+    return 127
+  fi
+  if (( left <= 0 )); then
+    echo "$1 was skipped, the time limit of $BUDGET s is used up" >&2
+    return 124
+  fi
+  (( limit > left )) && limit=$left
+  timeout -k 2 "$limit" env -i PATH="$PATH" LC_ALL=C TZ=UTC "$@" || code=$?
+  if (( code == 124 || code == 137 )); then
+    echo "$1 did not finish within $limit s" >&2
+  fi
+  return "$code"
+}
+
+audit() {
+  run 5 logger -t aiops-reader -p authpriv.info -- "client=$client $1" >/dev/null 2>&1
+}
+
+reject() {
+  local quoted
+  printf -v quoted '%q' "${request:0:300}"
+  audit "rejected ($1): $quoted"
+  echo "rejected: $1" >&2
+  exit 64
+}
+
+# section NAME FUNCTION: prints what FUNCTION writes to stdout as rows of the section, and
+# what arrives on stderr as its problem.
+section() {
+  local problem code
+  echo "#$1"
+  { problem=$( { "$2" | frame >&3; } 2>&1 | { head -c 300; cat >/dev/null; } ); code=$?; } 3>&1
+  if (( code == 99 )); then
+    echo '~'
+  elif [[ -n $problem ]]; then
+    printf '!%s\n' "${problem//[[:cntrl:]]/ }"
+  elif (( code != 0 )); then
+    echo "!failed with exit code $code"
+  fi
+}
+
+frame() {
+  awk -v max="$MAX_ROWS" 'NR > max { exit 99 } { print " " $0 }'
+}
+
+# users UID...: "user <uid> <name>" for the ids that have a name.
+users() {
+  (( $# )) || return 0
+  run 3 getent passwd "$@" 2>/dev/null | awk -F: '{ print "user " $3 " " $1 }'
+}
+
+# units FILTER: the loaded units it selects. systemd-run makes the command line it was given,
+# with any password in it, the description of the new unit. A description is therefore passed
+# on only for a unit that is known not to be transient. Rows without a load state in the
+# second column are dropped: they are the further lines of such a command line.
+units() {
+  {
+    run 8 systemctl show "$1" --all --no-pager --property=Id,Transient -- '*'
+    printf '\n=\n'
+    run 8 systemctl list-units "$1" --all --full --plain --no-legend --no-pager
+  } | awk '
+    $0 == "=" { listing = 1; next }
+    !listing {
+      if (sub(/^Id=/, "")) id = $0
+      else if (sub(/^Transient=/, "")) transient = $0
+      else { if (transient == "no") permanent[id] = 1; id = transient = "" }
+      next
+    }
+    {
+      # Older versions print a marker in front of failed units.
+      first = $1 ~ /[A-Za-z0-9]/ ? 1 : 2
+      if ($(first + 1) !~ /^(loaded|not-found|bad-setting|error|merged|masked|stub)$/) next
+      if ($first in permanent) print
+      else print $first, $(first + 1), $(first + 2), $(first + 3)
+    }'
+}
+
+# ---- logs -----------------------------------------------------------------------------------
+
+# Input: one journal entry per line as a flat JSON object. Output: the same, reduced to the
+# fields below. systemd before 236 (RHEL 7, SLES 12) cannot select fields itself and would
+# include _CMDLINE, the arguments of the process. Arguments: row limit, text to look for, the
+# same text as it appears inside a JSON string, user id of this account.
+readonly JOURNAL_FILTER='
+function bytes_to_text(list,   part, n, i, s) {
+  n = split(substr(list, 2, length(list) - 2), part, /[ ,]+/)
+  for (i = 1; i <= n; i++) if (part[i] != "") s = s sprintf("%c", part[i] + 0)
+  return s
+}
+# Cuts an oversized value without leaving half an escape sequence behind.
+function cut(value,   tail, slashes) {
+  if (length(value) <= limit) return value
+  if (value ~ /^\[/) {
+    value = substr(value, 1, limit)
+    sub(/,[^,]*$/, "", value)
+    return value "]"
+  }
+  value = substr(value, 1, limit)
+  if (match(value, /\\+(u[0-9a-fA-F]?[0-9a-fA-F]?[0-9a-fA-F]?)?$/)) {
+    tail = substr(value, RSTART)
+    slashes = match(tail, /[^\\]/) ? RSTART - 1 : length(tail)
+    if (slashes % 2) value = substr(value, 1, length(value) - length(tail) + slashes - 1)
+  }
+  return value "\""
+}
+BEGIN {
+  max = ARGV[1]; plain = tolower(ARGV[2]); escaped = tolower(ARGV[3]); own = "\"" ARGV[4] "\""; ARGC = 1
+  limit = 2000
+  split("__REALTIME_TIMESTAMP PRIORITY SYSLOG_IDENTIFIER _COMM _PID _UID _SYSTEMD_UNIT UNIT MESSAGE", name, " ")
+  for (i in name) wanted[name[i]] = 1
+}
+/^\{/ {
+  # Cheap first look, so that a busy journal is searched without taking every entry apart.
+  if (plain != "" && !index(tolower($0), escaped) && $0 !~ /"MESSAGE" ?: ?\[/) next
+  rest = $0; out = uid = tag = message = ""
+  while (match(rest, /^[{, ]*"[A-Za-z0-9_]+" ?: ?/)) {
+    key = substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1)
+    gsub(/[^A-Za-z0-9_]/, "", key)
+    if (rest ~ /^"/)       found = match(rest, /^"[^"\\]*(\\.[^"\\]*)*"/)
+    else if (rest ~ /^\[/) found = match(rest, /^\[([^]["]|"[^"\\]*(\\.[^"\\]*)*"|\[[^]]*\])*\]/)
+    else                   found = match(rest, /^[^,}]*/)
+    if (!found) break
+    value = substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1)
+    if (!(key in wanted) || key in seen) continue
+    # A field that occurs several times is a list; the first value stands for it.
+    if (value ~ /^\[ *"/)  { sub(/^\[ */, "", value); match(value, /^"[^"\\]*(\\.[^"\\]*)*"/); value = substr(value, 1, RLENGTH) }
+    if (value ~ /^\[ *\[/) { sub(/^\[ */, "", value); value = substr(value, 1, index(value, "]")) }
+    seen[key] = 1
+    if (key == "_UID") { uid = value; continue }
+    if (key == "SYSLOG_IDENTIFIER") tag = value
+    if (key == "MESSAGE") message = value
+    out = out (out == "" ? "" : ",") "\"" key "\":" cut(value)
+  }
+  split("", seen)
+  # The audit entries of this role quote the text of every search: they would be a false hit, and
+  # a way to plant text for whoever reads the log next. journald sets _UID, so no other account
+  # can hide its entries with the tag.
+  if (uid == own && tag == "\"aiops-reader\"") next
+  if (plain != "") {
+    if (message ~ /^\[/) { if (!index(tolower(bytes_to_text(message)), plain)) next }
+    else if (!index(tolower(message), escaped)) next
+  }
+  print "{" out "}"
+  if (++count >= max) exit
+}'
+
+logs() {
+  section entries journal
+}
+
+journal() {
+  local since until text=${arg[text]-} escaped version code select
+  printf -v since '%(%F %T)T' "${arg[since]}"
+  printf -v until '%(%F %T)T' "${arg[until]}"
+  # No --quiet: its absence is what makes journalctl say that the account may not read the
+  # system journal. With it the answer would be a silent "no entries". No --lines either: the
+  # filter leaves entries out, so only it can count.
+  select=(--no-pager --output=json --all --reverse --since="$since" --until="$until")
+  [[ -n ${arg[unit]-} ]] && select+=(--unit="${arg[unit]}")
+  [[ -n ${arg[priority]-} ]] && select+=(--priority="${arg[priority]}")
+  version=$(run 5 journalctl --version) || return
+  if [[ $version =~ ^systemd\ ([0-9]+) ]] && (( BASH_REMATCH[1] >= 236 )); then
+    select+=(--output-fields=PRIORITY,SYSLOG_IDENTIFIER,_COMM,_PID,_UID,_SYSTEMD_UNIT,UNIT,MESSAGE)
+  fi
+  escaped=${text//\\/\\\\}
+  escaped=${escaped//\"/\\\"}
+  run 20 journalctl "${select[@]}" | run 25 awk -- "$JOURNAL_FILTER" "${arg[max]}" "$text" "$escaped" "$EUID"
+  code=$?
+  # 1 is "no entries" on some versions, a real error also says so on stderr. 141 is the
+  # broken pipe that journalctl gets once the filter has enough rows.
+  (( code == 1 || code == 141 )) || return "$code"
+}
+
+# ---- metrics --------------------------------------------------------------------------------
+
+metrics() {
+  section host host
+  section memory memory
+  section filesystems filesystems
+  section failed_units failed_units
+  section activity activity
+}
+
+host() {
+  local line cpus=0
+  echo "uptime $(</proc/uptime)"
+  echo "loadavg $(</proc/loadavg)"
+  while IFS= read -r line; do
+    [[ $line == cpu[0-9]* ]] && (( cpus += 1 ))
+  done </proc/stat
+  echo "cpus $cpus"
+}
+
+memory() {
+  run 2 grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree):' /proc/meminfo
+}
+
+# df gets the mount points by name. Left to itself it silently omits those below a directory
+# that this account cannot enter, and with --local since version 9 also OCFS2, VxFS and other
+# cluster filesystems. Network filesystems are never asked: statfs on a dead NFS mount blocks in
+# the kernel, where no timeout helps.
+filesystems() {
+  local type device mount rest paths=()
+  # The types that lie on a block device, and those that do although the kernel says "nodev".
+  local -A disk=([zfs]=1 [acfs]=1 [gpfs]=1 [vxfs]=1) mounts=()
+  while read -r type rest; do
+    [[ $type == nodev ]] || disk[$type]=1
+  done </proc/filesystems
+  disk[iso9660]='' disk[squashfs]=''
+  while read -r _ _ device _ mount rest; do
+    type=${rest#* - }
+    type=${type%% *}
+    [[ -n ${disk[$type]-} ]] || continue
+    # The shortest path stands for all bind mounts of a filesystem.
+    [[ -n ${mounts[$device]-} && ${#mounts[$device]} -le ${#mount} ]] || mounts[$device]=$mount
+  done </proc/self/mountinfo
+  (( ${#mounts[@]} )) || return 0
+  for mount in "${mounts[@]}"; do
+    mount=${mount//\\040/ }
+    mount=${mount//\\011/$'\t'}
+    mount=${mount//\\012/$'\n'}
+    mount=${mount//\\134/\\}
+    paths+=("$mount")
+  done
+  run 5 df --block-size=1024 --output=source,fstype,size,used,avail,itotal,iused,target -- "${paths[@]}"
+}
+
+failed_units() {
+  units --state=failed
+}
+
+# CPU use as the difference of two samples: "cpu" lines are the machine, "process <ticks>
+# <resident pages> <pid> <uid> <name>" the busiest and the largest processes. Reading
+# /proc/<pid>/stat gives the name only; the arguments (cmdline) and the environment of
+# processes carry secrets and are never read. The "cpu" lines are taken directly before and
+# after the pause, so that the work of this function does not count as load of the server.
+activity() {
+  local -A before=()
+  local -A ids=()
+  local pass pids dir stat name fields id ticks rows=() pages pid uid key real rest
+  if [[ ! -r /proc/1/stat ]]; then
+    echo "processes of other users are hidden on this server (/proc is mounted with hidepid)" >&2
+  fi
+  echo "pagesize $(run 2 getconf PAGESIZE)"
+  for pass in 1 2; do
+    if (( pass == 2 )); then run 3 sleep 1; fi
+    echo "uptime $(</proc/uptime)"
+    (( pass == 1 )) || processor
+    set +f; pids=(/proc/[0-9]*); set -f
+    for dir in "${pids[@]}"; do
+      # This very loop would otherwise be among the busiest processes of a quiet server.
+      [[ ${dir##*/} == "$BASHPID" ]] && continue
+      stat=
+      # The whole file, because a process name may contain a newline. It may also contain
+      # ")", but nothing after the name does.
+      IFS= read -r -d '' stat 2>/dev/null <"$dir/stat"
+      [[ $stat == *\(*\)* ]] || continue
+      # shellcheck disable=SC2206  # numbers separated by spaces, and globbing is off
+      fields=(${stat##*\)})
+      id=${dir##*/}.${fields[19]}
+      ticks=$(( fields[11] + fields[12] ))
+      if (( pass == 1 )); then
+        before[$id]=$ticks
+      else
+        name=${stat#*\(}
+        name=${name%\)*}
+        rows+=("$(( ticks - ${before[$id]-$ticks} )) ${fields[21]} ${dir##*/} ${name//[[:cntrl:]]/?}")
+      fi
+    done 2>/dev/null
+    (( pass == 2 )) || processor
+  done
+  (( ${#rows[@]} )) || return 0
+  while read -r ticks pages pid name; do
+    uid=-
+    while read -r key real uid rest; do
+      [[ $key == Uid: ]] && break
+      uid=-
+    done 2>/dev/null <"/proc/$pid/status"
+    echo "process $ticks $pages $pid $uid $name"
+    [[ $uid == - ]] || ids[$uid]=1
+  done 2>/dev/null < <(
+    { printf '%s\n' "${rows[@]}" | run 5 sort -k1,1nr | awk -v top="$TOP_PROCESSES" 'NR <= top'
+      printf '%s\n' "${rows[@]}" | run 5 sort -k2,2nr | awk -v top="$TOP_PROCESSES" 'NR <= top'
+    } | run 5 sort -u)
+  (( ${#ids[@]} )) && users "${!ids[@]}"
+  return 0
+}
+
+processor() {
+  local line
+  IFS= read -r line </proc/stat
+  echo "$line"
+}
+
+# ---- inventory ------------------------------------------------------------------------------
+
+inventory() {
+  local wanted=${arg[sections]},
+  while [[ -n $wanted ]]; do
+    case ${wanted%%,*} in
+      os)       section os os ;;
+      services) section services.units service_units
+                section services.files service_files ;;
+      software) section software software ;;
+      ports)    section ports ports ;;
+      disks)    section disks disks ;;
+      network)  section network.links links
+                section network.addresses addresses
+                section network.routes routes
+                section network.dns dns ;;
+      timers)   section timers timers ;;
+    esac
+    wanted=${wanted#*,}
+  done
+}
+
+# Passes the rows whose name contains the requested text. A name can be preceded by the
+# marker that older systemctl versions print in front of failed units.
+named() {
+  awk -- 'BEGIN { want = tolower(ARGV[1]); ARGC = 1 }
+    { name = $1 !~ /[A-Za-z0-9]/ ? $2 : $1 }
+    want == "" || index(tolower(name), want)' "${arg[name]-}"
+}
+
+os() {
+  local file line
+  run 2 cat /etc/os-release
+  echo "hostname=$(</proc/sys/kernel/hostname)"
+  echo "kernel=$(</proc/sys/kernel/osrelease)"
+  echo "architecture=$(run 2 uname -m)"
+  echo "timezone=$(run 2 readlink /etc/localtime)"
+  while IFS= read -r line; do
+    [[ $line == btime\ * ]] && echo "boot=${line#* }"
+  done </proc/stat
+  while IFS= read -r line; do
+    [[ $line == model\ name* ]] && echo "cpu=${line#*: }" && break
+  done </proc/cpuinfo
+  for file in sys_vendor product_name; do
+    [[ -r /sys/class/dmi/id/$file ]] && echo "$file=$(</sys/class/dmi/id/"$file")"
+  done
+  # Exits with 1 on bare metal, where it prints "none".
+  command -v systemd-detect-virt >/dev/null && echo "virtualization=$(run 3 systemd-detect-virt)"
+  [[ -r /sys/fs/selinux/enforce ]] && echo "selinux=$(</sys/fs/selinux/enforce)"
+  # The file is written by a hook of an optional package. Without one its absence says nothing.
+  if [[ -e /run/reboot-required ]]; then
+    echo reboot_required=1
+  elif run 2 grep -rqs reboot-required /etc/kernel/postinst.d /usr/share/kernel/postinst.d; then
+    echo reboot_required=0
+  fi
+  return 0
+}
+
+service_units() {
+  units --type=service | named
+}
+
+service_files() {
+  run 8 systemctl list-unit-files --type=service --full --no-legend --no-pager | named
+}
+
+# A dpkg system can carry the rpm tool and the other way round, so the one with a package
+# database decides.
+software() {
+  if [[ -s /var/lib/dpkg/status ]]; then
+    # shellcheck disable=SC2016  # the fields are for dpkg-query, not for bash
+    run 15 dpkg-query --show \
+      --showformat='${Package}\t${Version}\t${Architecture}\t${Maintainer}\t\t${Status}\n' |
+      awk -F'\t' '$NF ~ / installed$/'
+  else
+    run 15 rpm --query --all \
+      --queryformat '%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\t%{VENDOR}\t%{INSTALLTIME}\t\n'
+  fi | named | run 5 sort
+}
+
+# The owning process of a socket is visible to root only. The user id is not, and neither is
+# the control group, which names the systemd service (iproute2 5.9 and later).
+ports() {
+  local rows line
+  local -A ids=([0]=1)
+  rows=$(run 5 ss --listening --numeric --tcp --udp --extended --cgroup 2>/dev/null) ||
+    rows=$(run 5 ss --listening --numeric --tcp --udp --extended) || return
+  while IFS= read -r line; do
+    printf '%s\n' "$line"
+    [[ $line =~ \ uid:([0-9]+) ]] && ids[${BASH_REMATCH[1]}]=1
+  done < <(printf '%s\n' "$rows")
+  users "${!ids[@]}"
+  return 0
+}
+
+disks() {
+  run 5 lsblk --pairs --bytes --exclude 1,7 --output NAME,KNAME,PKNAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL
+}
+
+links()     { run 5 ip -o link show; }
+addresses() { run 5 ip -o address show; }
+routes()    { run 5 ip -o -4 route show default; run 5 ip -o -6 route show default; }
+
+dns() {
+  local file=/etc/resolv.conf
+  # systemd-resolved lists only itself there. The servers it asks are in a file of its own.
+  if [[ -r /run/systemd/resolve/resolv.conf ]] && run 2 grep -qE '^nameserver[[:space:]]+127\.0\.0\.53' "$file"; then
+    file=/run/systemd/resolve/resolv.conf
+  fi
+  run 2 grep -E '^(nameserver|search|domain)[[:space:]]' "$file"
+}
+
+timers() {
+  run 8 systemctl list-timers --all --full --no-legend --no-pager
+}
+
+# ---- request --------------------------------------------------------------------------------
+
+request=${SSH_ORIGINAL_COMMAND-}
+client=${SSH_CONNECTION-local}
+client=${client%% *}
+
+# decode BASE64URL: sets value to the text it stands for. Written in bash because command
+# substitution would silently drop NUL bytes and trailing newlines. No key needs a control
+# character, so none is let through.
+readonly DIGITS=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_
+decode() {
+  local i digit byte char bits=0 held=0
+  value=
+  (( ${#1} <= 340 )) || return
+  for (( i = 0; i < ${#1}; i++ )); do
+    digit=${DIGITS%%"${1:i:1}"*}
+    (( bits = (bits << 6 | ${#digit}) & 0xffff, held += 6 ))
+    (( held >= 8 )) || continue
+    (( held -= 8, byte = bits >> held & 0xff ))
+    (( byte >= 32 && byte != 127 )) || return
+    printf -v char '\\x%02x' "$byte"
+    value+=$char
+  done
+  # What is left over is padding: fewer than six bits, all zero.
+  (( held < 6 && (bits & (1 << held) - 1) == 0 )) || return
+  printf -v value '%b' "$value"
+}
+
+(( ${#request} <= MAX_REQUEST )) || reject "the request is longer than $MAX_REQUEST bytes"
+grammar='^v1 ([a-z]+)(( [a-z]+=[A-Za-z0-9_-]+)*)$'
+[[ $request =~ $grammar ]] || reject 'the request does not have the form "v1 <operation> key=<base64url> ..."'
+operation=${BASH_REMATCH[1]}
+rest=${BASH_REMATCH[2]}
+case $operation in
+  logs|metrics|inventory) ;;
+  *) reject 'unknown operation' ;;
+esac
+
+declare -A arg=()
+summary=$operation
+pair='^ ([a-z]+)=([A-Za-z0-9_-]+)(.*)$'
+any_section='(os|services|software|ports|disks|network|timers)'
+while [[ $rest =~ $pair ]]; do
+  key=${BASH_REMATCH[1]}
+  encoded=${BASH_REMATCH[2]}
+  rest=${BASH_REMATCH[3]}
+  case $operation.$key in
+    logs.since|logs.until) allowed='^[1-9][0-9]{0,10}$' ;;
+    logs.max)              allowed='^[1-9][0-9]{0,3}$' ;;
+    logs.priority)         allowed='^[0-7]$' ;;
+    logs.unit)             allowed='^[A-Za-z0-9_@:\][A-Za-z0-9_@:.\-]{0,254}$' ;;
+    logs.text)             allowed= ;;  # any text, see decode
+    inventory.sections)    allowed="^$any_section(,$any_section){0,6}\$" ;;
+    inventory.name)        allowed='^[A-Za-z0-9_][A-Za-z0-9_@:.+-]{0,63}$' ;;
+    *)                     reject "unknown key for $operation" ;;
+  esac
+  [[ -z ${arg[$key]+given} ]] || reject "$key is given twice"
+  decode "$encoded" || reject "$key is not base64url text without control characters"
+  [[ -z $allowed || $value =~ $allowed ]] || reject "the value of $key is not allowed"
+  arg[$key]=$value
+  summary+=" $key=$value"
+done
+case $operation in
+  logs)      required='since until max' ;;
+  inventory) required=sections ;;
+  *)         required= ;;
+esac
+for key in $required; do
+  [[ -n ${arg[$key]-} ]] || reject "$key is missing"
+done
+
+audit "$summary"
+{ echo 'aiops-reader 1'; "$operation"; echo .; } 2>/dev/null | head -c "$MAX_ANSWER"
+exit 0

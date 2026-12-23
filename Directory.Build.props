@@ -8,26 +8,23 @@
   </PropertyGroup>
 
   <!--
-    Security pins for transitive packages. NuGet audit findings are errors in this repo
-    (NU1902/NU1903 under TreatWarningsAsErrors), so a vulnerable transitive version is
-    lifted here, in one place, instead of being suppressed. Raise the version when a new
-    advisory lands and delete a pin once the packages that pull it in ship a fixed version.
+    NuGet audit. The advisory database is live data, so a finding can appear without any change
+    in this repo. With every finding an error, an untouched clone that built yesterday stops
+    restoring in a new environment (it happened with System.Security.Cryptography.* and again
+    with System.Net.Http.WinHttpHandler). CI stays strict, so the repo cannot carry a known
+    vulnerable package unnoticed; anywhere else a finding is printed as a warning and the
+    package can still be built.
+
+    NU1900/NU1905 mean "the audit data could not be read" (offline lab, internal feed without
+    an advisory database). That says nothing about the packages and is never an error.
+
+    Fix a finding by raising the package that pulls the vulnerable one in (dotnet nuget why
+    AiOps.slnx <package>), usually Microsoft.PowerShell.SDK. Pin a transitive package here only
+    when no such release exists yet, and delete the pin afterwards: a stale pin becomes a
+    downgrade error (NU1605) as soon as the parent package moves past it.
   -->
   <PropertyGroup>
-    <SystemSecurityCryptographyPinVersion>10.0.15</SystemSecurityCryptographyPinVersion>
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1900;NU1905</WarningsNotAsErrors>
+    <WarningsNotAsErrors Condition="'$(CI)' != 'true'">$(WarningsNotAsErrors);NU1901;NU1902;NU1903;NU1904</WarningsNotAsErrors>
   </PropertyGroup>
-
-  <!-- Pkcs reaches AiOps.Mcp (and therefore the test projects) through its package graph. -->
-  <ItemGroup Condition="'$(MSBuildProjectName)' != 'AiOps.Contracts'">
-    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="$(SystemSecurityCryptographyPinVersion)" />
-  </ItemGroup>
-
-  <!--
-    Xml is only resolved as a package in the test projects. AiOps.Mcp uses the Web SDK,
-    where the ASP.NET Core shared framework supplies it and the package is pruned, so a
-    reference there would be redundant (NU1510).
-  -->
-  <ItemGroup Condition="$(MSBuildProjectName.EndsWith('Tests'))">
-    <PackageReference Include="System.Security.Cryptography.Xml" Version="$(SystemSecurityCryptographyPinVersion)" />
-  </ItemGroup>
 </Project>

@@ -1,6 +1,11 @@
+using AiOps.Mcp;
 using AiOps.Mcp.Inventory;
 using AiOps.Mcp.Inventory.Search;
 using AiOps.Mcp.Remoting;
+using AiOps.Mcp.Tools;
+using AiOps.Mcp.Tools.Grafana;
+using AiOps.Mcp.Tools.Linux;
+using AiOps.Mcp.Tools.Zabbix;
 using Serilog;
 using Serilog.Events;
 
@@ -15,8 +20,8 @@ Log.Logger = new LoggerConfiguration()
     .MinimumLevel.Information()
     .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
     .Enrich.FromLogContext()
-    .WriteTo.Console(standardErrorFromLevel: LogEventLevel.Verbose)
-    .WriteTo.File(logPath, rollingInterval: RollingInterval.Day, retainedFileCountLimit: 14)
+    .WriteTo.Console(new SingleEntryFormatter(), standardErrorFromLevel: LogEventLevel.Verbose)
+    .WriteTo.File(new SingleEntryFormatter(), logPath, rollingInterval: RollingInterval.Day, retainedFileCountLimit: 14)
     .CreateLogger();
 
 try
@@ -38,7 +43,7 @@ try
         builder.Services
             .AddMcpServer()
             .WithHttpTransport()
-            .WithToolsFromAssembly();
+            .WithConfiguredTools(builder.Configuration);
 
         // SCOM webhook (HTTP mode only): accept → normalize → queue → forward.
         builder.Services.Configure<AiOps.Mcp.Alerts.AlertsOptions>(
@@ -103,7 +108,7 @@ try
         builder.Services
             .AddMcpServer()
             .WithStdioServerTransport()
-            .WithToolsFromAssembly();
+            .WithConfiguredTools(builder.Configuration);
 
         builder.Build().Run();
     }
@@ -150,4 +155,18 @@ static void AddCoreServices(IServiceCollection services, IConfiguration configur
         services.AddSingleton<IInventoryIndexer, QdrantInventoryIndexer>();
     else
         services.AddSingleton<IInventoryIndexer, NoOpInventoryIndexer>();
+
+    // Token-authenticated monitoring APIs. Redirects are not followed: the bearer token would
+    // have to be re-sent to wherever the answer points.
+    services.AddSingleton<AiOps.Mcp.Secrets.ISecretReader, AiOps.Mcp.Secrets.DpapiSecretReader>();
+    services.AddSingleton<AiOps.Mcp.Http.IJsonApiClient, AiOps.Mcp.Http.JsonApiClient>();
+    services.AddHttpClient(AiOps.Mcp.Http.JsonApiClient.HttpClientName, client =>
+        {
+            client.Timeout = Timeout.InfiniteTimeSpan; // per-call budget in JsonApiClient
+            client.MaxResponseContentBufferSize = AiOps.Mcp.Http.JsonApiClient.MaxResponseBytes;
+        })
+        .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false });
+    services.AddLinux(configuration);
+    services.AddZabbix(configuration);
+    services.AddGrafana(configuration);
 }

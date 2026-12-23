@@ -1,12 +1,16 @@
 # AIOps MCP Server (agentless)
 
 An [MCP](https://modelcontextprotocol.io) server that lets an LLM run live, read-only
-diagnostics against a Windows server fleet. Nothing is installed on the fleet: every call
-goes over WinRM to a locked-down [JEA](https://learn.microsoft.com/powershell/scripting/security/remoting/jea/overview)
-endpoint, and the JEA role capability — not the server's code — decides what may run.
+diagnostics against a server fleet: Windows, and optionally Linux, Zabbix, Grafana and SCOM.
+No agent runs on the fleet: every call to a Windows server goes over WinRM to a locked-down
+[JEA](https://learn.microsoft.com/powershell/scripting/security/remoting/jea/overview)
+endpoint, every call to a Linux server over SSH to a forced command, and that role on the
+target — not the server's code — decides what may run.
 
 ```
-User / SCOM alert → LLM → MCP server (this repo) → JEA over WinRM → fleet
+User / SCOM alert → LLM → MCP server (this repo) → JEA over WinRM → Windows fleet
+                                 │               → forced command over SSH → Linux servers
+                                 │               → SCOM, Zabbix API, Grafana API (read-only accounts)
                                  ↘ SQL Server (inventory snapshot) + Qdrant (fleet search)
 ```
 
@@ -21,14 +25,24 @@ User / SCOM alert → LLM → MCP server (this repo) → JEA over WinRM → flee
 | `search_inventory` | Semantic search across the fleet's inventory snapshots (optional: Qdrant + embeddings) |
 | `run_readonly` | One allow-listed cmdlet on a server's JEA endpoint |
 | `get_scom_*` (7 tools) | Alerts, health, performance history, discovered inventory, alert root cause, monitor state changes and the health of monitoring itself, read from System Center Operations Manager (optional) |
+| `get_linux_*` (4 tools) | Linux servers: journal search, CPU/memory/disk and top processes, inventory (services, packages, ports, disks, network, timers) (optional) |
+| `get_zabbix_*` (4 tools) | Zabbix 6.0 or later: open problems and their cause, host reachability, item history as min/avg/max/last (optional) |
+| `get_grafana_alerts`, `search_grafana_dashboards`, `get_grafana_dashboard`, `get_grafana_panel_data` | Grafana 10 or later: current alerts, dashboards, and the data behind a panel, using only the queries stored in it (optional) |
+
+Tools of an integration that is not configured are not offered to the LLM.
 
 ## Design rules
 
-- **Read-only and agentless.** The fleet needs one thing: the `AIOpsReader` JEA endpoint.
-- **JEA is the security boundary.** The server never filters command text; every visible
-  cmdlet carries an explicit parameter allow-list in `deploy/jea/AIOpsReader.psrc`.
-- **No secrets anywhere.** The service runs as a gMSA and uses integrated authentication
-  for WinRM, LDAP and SQL. There is nothing to put in a vault.
+- **Read-only and agentless.** A Windows server needs one thing, the `AIOpsReader` JEA
+  endpoint; a Linux server one unprivileged account with one script (`deploy/linux/`).
+- **The security boundary is on the target.** The server never filters command text. On
+  Windows every visible cmdlet carries an explicit parameter allow-list in
+  `deploy/jea/AIOpsReader.psrc`; on Linux sshd runs `deploy/linux/aiops-reader` whatever is
+  asked for, without sudo, and it knows three operations. In Zabbix and Grafana it is the
+  role of the read-only account.
+- **No secrets in configuration, code or logs.** The service runs as a gMSA and uses
+  integrated authentication for WinRM, LDAP and SQL, and can for SSH. Zabbix and Grafana only
+  accept API tokens: those are kept in DPAPI-encrypted files, and the configuration names the file.
 - **No central log store.** The only persisted data is one inventory snapshot per server.
 - **Bounded output.** Every tool caps and truncates what it returns to protect the LLM context.
 - **Windows Firewall is never touched.** Required network flows are documented for the
@@ -48,6 +62,7 @@ The short version:
 
 The JEA endpoint is rolled out to the fleet either by an SCCM configuration baseline
 (`deploy/sccm/`) or, for a handful of servers, with `deploy/jea/Install-JeaEndpoint.ps1`.
+Linux, Zabbix and Grafana are optional and can be added later.
 Start with the quick start in [`deploy/README.md`](deploy/README.md).
 
 ## Develop
@@ -61,6 +76,14 @@ dotnet run --project src/AiOps.Mcp            # stdio transport, for local debug
 dotnet run --project src/AiOps.Mcp -- --http  # streamable HTTP transport
 ```
 
+The Linux role has a suite of its own, which also runs in Git Bash:
+`bash deploy/linux/tests/run-tests.sh`.
+
+**`NU1901`–`NU1904` during a build** means that a package version has a published
+vulnerability. Those advisories appear without any change here, so outside CI they are
+warnings and the build continues; CI treats them as errors. `Directory.Build.props` says how
+to fix one.
+
 `tests/AiOps.Mcp.LabTests` runs against real servers and is skipped unless its
 `AIOPS_*` environment variables are set; it never runs in CI.
 
@@ -68,7 +91,7 @@ dotnet run --project src/AiOps.Mcp -- --http  # streamable HTTP transport
 |---|---|
 | `src/AiOps.Mcp` | MCP host, tools, session pool, inventory collection |
 | `src/AiOps.Contracts` | Tool input/output contracts |
-| `deploy/` | JEA role and session configuration, SCCM baseline scripts, installer, SQL |
+| `deploy/` | JEA role and session configuration, Linux role, SCCM baseline scripts, installer, SQL |
 | `tests/` | Unit tests and lab integration tests |
 
 ## Security notes
@@ -77,7 +100,11 @@ The MCP endpoint itself has no authentication by design, so reaching its port is
 to read access on every server it can reach. Restrict it at the network layer and set
 `Mcp:AllowedClientIps`. Changing `deploy/jea/*.psrc` changes the security boundary: review
 such changes accordingly, and regenerate the hash in `deploy/sccm/Detect-AIOpsReader.ps1`
-(a unit test fails until you do).
+(a unit test fails until you do). The same goes for `deploy/linux/aiops-reader`.
+
+A Grafana Viewer token can run any query on the data sources it sees, and a Zabbix token can
+do whatever its role allows. The tools restrict themselves; the tokens do not. Protect the
+token files like the logins they stand for.
 
 ## License
 

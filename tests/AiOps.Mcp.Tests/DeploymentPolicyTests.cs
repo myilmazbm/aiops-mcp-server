@@ -15,12 +15,15 @@ public class DeploymentPolicyTests
         "Disable-NetFirewallRule", "Set-NetFirewallProfile", "netsh advfirewall", "netsh firewall",
         // Side-effect offenders: these configure WinRM *and* open the firewall.
         "Enable-PSRemoting", "Set-WSManQuickConfig", "winrm quickconfig",
+        // The same policy on the Linux side.
+        "firewall-cmd", "ufw ", "iptables", "ip6tables", "nft ", "SuSEfirewall2",
     ];
 
     public static TheoryData<string> DeploymentScripts()
     {
         var data = new TheoryData<string>();
-        foreach (var path in System.IO.Directory.EnumerateFiles(LocateRepoDirectory("deploy"), "*.ps1", SearchOption.AllDirectories))
+        foreach (var path in System.IO.Directory.EnumerateFiles(LocateRepoDirectory("deploy"), "*", SearchOption.AllDirectories)
+                     .Where(p => Path.GetExtension(p) is ".ps1" or ".sh" or ""))
             data.Add(path);
         return data;
     }

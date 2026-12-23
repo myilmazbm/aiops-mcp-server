@@ -34,7 +34,15 @@ param(
     [string[]]$ScomSourceIps = @(),
     [string]$ScomServer = '',                           # SCOM management server FQDN (enables get_scom_* tools; needs AIOpsScomReader there)
     [string]$EmbeddingEndpoint = '',
-    [string]$QdrantEndpoint = ''
+    [string]$QdrantEndpoint = '',
+    [string[]]$LinuxServers = @(),                      # Linux servers for the get_linux_* tools (also the allow-list); needs -LinuxKnownHostsFile
+    [string]$LinuxKnownHostsFile = '',                  # host keys of those servers; an unknown or changed key is refused
+    [string]$LinuxIdentityFile = '',                    # SSH private key; omit to log on with Kerberos as the service account
+    [string]$ZabbixUrl = '',                            # Zabbix frontend root (enables get_zabbix_*); needs -ZabbixTokenFile
+    [string]$ZabbixTokenFile = '',                      # written by Set-AiOpsSecret.ps1; the token itself is never a parameter
+    [string]$GrafanaUrl = '',                           # Grafana root (enables get_grafana_*); needs -GrafanaTokenFile
+    [string]$GrafanaTokenFile = '',
+    [switch]$AllowInsecureHttp                          # labs only: accept http:// for Zabbix and Grafana (the token travels in clear text)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,6 +71,28 @@ function Set-ConfigValue {
         $node = $child
     }
     $node | Add-Member -NotePropertyName $Path[$Path.Length - 1] -NotePropertyValue $Value -Force
+}
+
+# Optional integrations. Setting => value for the parameters that were passed; the same table
+# feeds a fresh configuration and an upgrade, so neither can forget one.
+$integrationSettings = [ordered]@{}
+if ($PSBoundParameters.ContainsKey('LinuxServers'))        { $integrationSettings['Linux:Servers']        = @($LinuxServers) }
+if ($PSBoundParameters.ContainsKey('LinuxKnownHostsFile')) { $integrationSettings['Linux:KnownHostsFile'] = $LinuxKnownHostsFile }
+if ($PSBoundParameters.ContainsKey('LinuxIdentityFile'))   { $integrationSettings['Linux:IdentityFile']   = $LinuxIdentityFile }
+if ($PSBoundParameters.ContainsKey('ZabbixUrl'))           { $integrationSettings['Zabbix:Url']           = $ZabbixUrl }
+if ($PSBoundParameters.ContainsKey('ZabbixTokenFile'))     { $integrationSettings['Zabbix:TokenFile']     = $ZabbixTokenFile }
+if ($PSBoundParameters.ContainsKey('GrafanaUrl'))          { $integrationSettings['Grafana:Url']          = $GrafanaUrl }
+if ($PSBoundParameters.ContainsKey('GrafanaTokenFile'))    { $integrationSettings['Grafana:TokenFile']    = $GrafanaTokenFile }
+if ($PSBoundParameters.ContainsKey('AllowInsecureHttp')) {
+    $integrationSettings['Zabbix:AllowInsecureHttp']  = [bool]$AllowInsecureHttp
+    $integrationSettings['Grafana:AllowInsecureHttp'] = [bool]$AllowInsecureHttp
+}
+# The upgrade below mirrors InstallDir, which would delete a key or token kept inside it.
+foreach ($secretPath in @($LinuxKnownHostsFile, $LinuxIdentityFile, $ZabbixTokenFile, $GrafanaTokenFile) | Where-Object { $_ }) {
+    if (-not [System.IO.Path]::IsPathRooted($secretPath)) { throw "'$secretPath' must be an absolute path: the service does not run from this directory." }
+    if (([System.IO.Path]::GetFullPath($secretPath) + '\').StartsWith([System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "'$secretPath' is inside $InstallDir and would be deleted by an upgrade; keep it elsewhere, for example C:\ProgramData\AiOpsMcp\secrets."
+    }
 }
 
 if (-not (Test-Path $PublishDir)) { throw "PublishDir not found: $PublishDir" }
@@ -140,6 +170,9 @@ if (Test-Path $configPath) {
     Set-ConfigValue -Config $config -Path @('Inventory', 'NightlyHourLocal') -Value 2
     Set-ConfigValue -Config $config -Path @('Inventory', 'EmbeddingEndpoint') -Value $EmbeddingEndpoint
     Set-ConfigValue -Config $config -Path @('Inventory', 'QdrantEndpoint') -Value $QdrantEndpoint
+}
+foreach ($setting in $integrationSettings.Keys) {
+    Set-ConfigValue -Config $config -Path ($setting -split ':') -Value $integrationSettings[$setting]
 }
 $config | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $configPath -Encoding UTF8
 

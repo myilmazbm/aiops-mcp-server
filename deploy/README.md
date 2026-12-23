@@ -1,8 +1,10 @@
 # Deployment
 
-Agentless: nothing is installed on the fleet. The MCP server is one Windows Service on one
-host; every fleet server only gets a read-only JEA session configuration (`AIOpsReader`).
-One gMSA does everything — WinRM/JEA, SQL, LDAP — so there is no password anywhere.
+Agentless: no service or daemon is installed on the fleet. The MCP server is one Windows
+Service on one host; every fleet server only gets a read-only JEA session configuration
+(`AIOpsReader`), and a Linux server one unprivileged account with one script (§10).
+One gMSA does everything — WinRM/JEA, SQL, LDAP — so there is no password anywhere. The
+optional Zabbix and Grafana integrations need an API token each, kept encrypted in a file (§11).
 Windows Firewall is never configured by any script here; the flows the network team must
 open on the firewall appliances are listed in [§6](#6-network-flows-for-the-firewall-appliances).
 
@@ -19,7 +21,9 @@ Replace every `<placeholder>`. Steps 1–8 in order; step 5 is optional.
 - **Fleet servers**: WinRM already enabled (HTTP 5985), Windows PowerShell 5.1.
 - **Network**: the flows in [§6](#6-network-flows-for-the-firewall-appliances) are open on the firewall appliances.
 - **Build machine** (any Windows machine, only for step 1): .NET 10 SDK and a NuGet feed.
-- Optional: SCOM management server (step 5); an embedding service and Qdrant (`search_inventory`).
+- Optional: SCOM management server (step 5); an embedding service and Qdrant (`search_inventory`);
+  Linux servers ([§10](#10-linux-servers-optional)); Zabbix or Grafana ([§11](#11-zabbix-and-grafana-optional)).
+  Each of these can also be added later.
 
 ### Step 1 — Build the package (build machine)
 
@@ -126,6 +130,13 @@ $p = @{
     # ScomSourceIps     = '<scom-server-ip>'
     # EmbeddingEndpoint = 'http://<embedding-host>:8000'
     # QdrantEndpoint    = 'http://<qdrant-host>:6334'
+    # LinuxServers        = '<linux1-fqdn>', '<linux2-fqdn>'                          # §10
+    # LinuxKnownHostsFile = 'C:\ProgramData\AiOpsMcp\secrets\linux_known_hosts'
+    # LinuxIdentityFile   = 'C:\ProgramData\AiOpsMcp\secrets\linux_id_ed25519'
+    # ZabbixUrl           = 'https://<zabbix-host>'                                   # §11
+    # ZabbixTokenFile     = 'C:\ProgramData\AiOpsMcp\secrets\zabbix.token'
+    # GrafanaUrl          = 'https://<grafana-host>'                                  # §11
+    # GrafanaTokenFile    = 'C:\ProgramData\AiOpsMcp\secrets\grafana.token'
 }
 .\deploy\Test-AiOpsPrerequisites.ps1 @p
 ```
@@ -168,6 +179,9 @@ deploy/
   Test-AiOpsPrerequisites.ps1   read-only preflight for the MCP host
   Install-AiOpsMcp.ps1          MCP host: install or upgrade the Windows Service (gMSA)
   Uninstall-AiOpsMcp.ps1        MCP host: remove the Windows Service
+  Set-AiOpsSecret.ps1           MCP host: store a Zabbix or Grafana API token, encrypted (§11)
+  New-AiOpsSshKey.ps1           MCP host: create the SSH key of the service (§10)
+  SecretFolder.ps1              shared by those two and the preflight: who may write where secrets are kept
   appsettings.Production.example.json   every setting, for reference (§2)
   jea/                          the fleet endpoint
     AIOpsReader.psrc              read-only role capability - THE security boundary
@@ -175,6 +189,11 @@ deploy/
     Register-AIOpsReader.ps1      idempotent registration, run locally on a server as SYSTEM/admin
     Install-JeaEndpoint.ps1       pushes the three files above to named servers without SCCM
     scom/                         the SCOM management server endpoint (one host, optional)
+  linux/                        Linux servers (§10)
+    aiops-reader                  read-only role - THE security boundary on Linux
+    install-aiops-reader.sh       Linux server, root: account, role, sshd settings
+    uninstall-aiops-reader.sh     Linux server, root: removes all of it
+    tests/                        test suites of these scripts
   sccm/                         Configuration Baseline scripts
     Detect-AIOpsReader.ps1        discovery: prints Compliant / NonCompliant
     Remediate-AIOpsReader.ps1     remediation: stages jea/* and runs the register script
@@ -192,6 +211,9 @@ deploy/
 | `Install-JeaEndpoint.ps1` | admin workstation, operator | stages into `C:\ProgramData\AIOps\Deploy` on each target and runs the register script there |
 | `Detect-` / `Remediate-AIOpsReader.ps1` | fleet server, SYSTEM (SCCM) | detect: nothing; remediate: as `Install-JeaEndpoint.ps1`, from the content source |
 | `Register-AIOpsScomReader.ps1` | SCOM management server, admin | `AIOpsScomReader` session configuration; restarts WinRM |
+| `Set-AiOpsSecret.ps1` | MCP host, elevated | the token file, and its directory when it does not exist |
+| `New-AiOpsSshKey.ps1` | MCP host, elevated | the key pair, and its directory when it does not exist |
+| `install-aiops-reader.sh` | Linux server, root | account `aiops-reader`, `/opt/aiops-reader`, `/etc/aiops-reader`, its key file and its block in the sshd configuration; reloads sshd |
 
 ## 2. Configuration (`appsettings.Production.json`)
 
@@ -200,7 +222,8 @@ create it by hand. Settings without an installer parameter are edited in the fil
 followed by `Restart-Service AiOpsMcp`. They survive upgrades: a re-run only merges the
 parameters that were actually passed (`-SqlServer` and `-Servers` are mandatory and therefore
 always rewritten). `appsettings.Production.example.json` lists every setting with its default;
-JSON cannot carry comments, so the explanation is here. The file never contains a credential.
+JSON cannot carry comments, so the explanation is here. The file never contains a credential:
+the settings ending in `File` name a file that holds one.
 
 | Setting | Installer parameter | Meaning |
 |---|---|---|
@@ -211,6 +234,15 @@ JSON cannot carry comments, so the explanation is here. The file never contains 
 | `Alerts:QueueCapacity`, `MaxBodyBytes`, `ForwardAttempts`, `ForwardRetryDelayMs` | — | In-memory alert queue size, request size limit (larger is rejected with 413), forward retries and delay. |
 | `Scom:ManagementServer` | `-ScomServer` | FQDN of the SCOM management server. Empty disables the `get_scom_*` tools. |
 | `Scom:JeaEndpointName` | — | `AIOpsScomReader`. |
+| `Linux:Servers` | `-LinuxServers` | Linux servers the tools may reach, by FQDN. Also the allow-list: no other name is ever contacted. Empty hides the `get_linux_*` tools. |
+| `Linux:KnownHostsFile` | `-LinuxKnownHostsFile` | Host keys of those servers, mandatory. An unknown or changed key is refused, never learned. |
+| `Linux:IdentityFile` | `-LinuxIdentityFile` | SSH private key. Empty = Kerberos as the service account. |
+| `Linux:User`, `Port`, `SshPath` | — | `aiops-reader`, `22`, and the OpenSSH client of Windows (`System32\OpenSSH\ssh.exe`). For another port see §10. |
+| `Linux:MaxConcurrency`, `PerServerTimeoutSeconds`, `ConnectTimeoutSeconds` | — | Fan-out tuning (10 / 30 / 10). Keep the server timeout at 30 or more: the role gives itself 25 seconds, and connecting comes on top. |
+| `Zabbix:Url`, `Grafana:Url` | `-ZabbixUrl`, `-GrafanaUrl` | Root URL, with its sub-path if there is one, for Zabbix without `api_jsonrpc.php`. Empty hides the tools. |
+| `Zabbix:TokenFile`, `Grafana:TokenFile` | `-ZabbixTokenFile`, `-GrafanaTokenFile` | File written by `Set-AiOpsSecret.ps1`. |
+| `Zabbix:AllowInsecureHttp`, `Grafana:AllowInsecureHttp` | `-AllowInsecureHttp` | Accept `http://`, which sends the token in clear text. Labs only. The parameter sets both and survives upgrades; `-AllowInsecureHttp:$false` turns it off again. |
+| `Zabbix:TimeoutSeconds`, `Grafana:TimeoutSeconds` | — | Time for one API request (30, at most 300). |
 | `Directory:LdapServer` | — | DC or domain DNS name for `resolve_servers`. Empty = the host's own domain. |
 | `Directory:DefaultSearchBase` | — | Search base DN. Empty = the domain's default naming context. |
 | `Directory:PageSize`, `TimeoutSeconds` | — | LDAP paging and bind/search timeout. |
@@ -327,6 +359,9 @@ Nothing connects from the fleet toward the MCP host.
 | 6 | SCOM management server(s) → MCP host | 5100/TCP | `/webhooks/scom` |
 | 7 | MCP host → embedding host | 8000/TCP | embeddings (only with `search_inventory`) |
 | 8 | MCP host → Qdrant host | 6334/TCP | vector index (only with `search_inventory`) |
+| 9 | MCP host → every Linux server | 22/TCP, or `Linux:Port` | SSH to the read-only role (only with §10) |
+| 10 | MCP host → Zabbix frontend | 443/TCP, or the port in `Zabbix:Url` | Zabbix API (only with §11). Not 10050 or 10051: no agent or Zabbix server is contacted |
+| 11 | MCP host → Grafana | 443/TCP, or the port in `Grafana:Url` | Grafana API (only with §11). Grafana itself queries its data sources |
 
 LDAPS (636) and the global catalog (3268/3269) were **dropped** from the DC row: the code
 binds over plain LDAP on the default port 389 and never queries the global catalog. Add them
@@ -359,6 +394,14 @@ Remove-Item 'C:\ProgramData\AIOps' -Recurse -Force      # transcripts and stagin
 
 **SCOM management server**: the same three commands with `-Name AIOpsScomReader`, and remove
 the gMSA from the "Read-Only Operators" user role.
+
+**Linux server** (root, from a copy of `deploy/linux`): `bash uninstall-aiops-reader.sh`. It
+removes the account, the role and its sshd settings, and reloads sshd.
+
+**Zabbix, Grafana**: revoke the API token there and delete the read-only account.
+
+**Keys and tokens on the MCP host**, which the uninstaller leaves alone:
+`Remove-Item C:\ProgramData\AiOpsMcp\secrets -Recurse`.
 
 **The rest**, when the environment is retired:
 
@@ -403,6 +446,28 @@ evaluation → the `.psrc` in the content source is not the one whose hash is em
 discovery script (§3). If scripts are blocked outright, check the PowerShell execution
 policy the configuration item runs under (Client Settings → Computer Agent).
 
+**The build stops with `NU190x`.** `NU1901`–`NU1904` name a package version with a published
+vulnerability. They are warnings, except where the environment variable `CI` is `true`; how to
+fix one is in `Directory.Build.props`. `NU1900` and `NU1905` only say that the NuGet source has
+no vulnerability data, as is usual for an internal feed.
+
+**`get_linux_*`, Zabbix or Grafana tools are missing in the client.** Tools of an integration
+without `Linux:Servers`, `Zabbix:Url` or `Grafana:Url` are not offered. After a change restart
+the service, then reconnect the client.
+
+**A Linux server is `unreachable`.** The error says why. *Host key* → the line of that server in
+the known-hosts file is missing or is written with another name than `Linux:Servers`; if the key
+changed, find out why before you replace it. *Permission denied* → the key was not installed
+there, or `--from` names another address than the one the MCP host connects from. On the server:
+`journalctl -u sshd` (`-u ssh` on Debian and Ubuntu) and `journalctl -t aiops-reader`.
+
+**Zabbix answers "Not authorized" although the token is right.** Apache may drop the
+`Authorization` header: set `CGIPassAuth On`. Behind an nginx proxy:
+`proxy_set_header Authorization $http_authorization;`.
+
+**Zabbix or Grafana finds nothing.** Usually the read-only account may not see the object: Zabbix
+needs Read on the host group, Grafana the Viewer role on the folder.
+
 ## 9. Clients
 
 - **Claude Code**: `claude mcp add --transport http aiops http://<mcp-host>:5100/`
@@ -419,3 +484,138 @@ $env:AIOPS_LAB_SERVER = '<fleet-server-fqdn>'
 $env:AIOPS_SQL_CONNECTION = 'Server=<sql-server>;Database=AiOpsInventory;Integrated Security=true;TrustServerCertificate=true'
 dotnet test tests/AiOps.Mcp.LabTests
 ```
+
+## 10. Linux servers (optional)
+
+Enables `get_linux_servers`, `get_linux_logs`, `get_linux_metrics` and `get_linux_inventory` for
+servers with systemd and OpenSSH. The MCP host signs in over SSH as the unprivileged account
+`aiops-reader`. Whatever it asks for, sshd runs one script (`aiops-reader`, a forced command),
+which knows three operations, uses no sudo and writes nothing. There is no shell, no port
+forwarding and no file transfer for the account. That script is the security boundary: do not
+edit it per environment, and treat every change to it as a security decision.
+
+The MCP host needs the OpenSSH client, which Windows Server 2019 and later offer as a capability.
+If `C:\Windows\System32\OpenSSH\ssh.exe` is missing (elevated; without internet access this needs
+a Features on Demand source):
+
+```powershell
+Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0
+```
+
+**1. Create the key** (MCP host, elevated). It has no passphrase; its ACL protects it. The
+script creates the `secrets` folder for SYSTEM, Administrators and the service account only, and
+refuses an existing one that ordinary users can write to.
+
+```powershell
+.\deploy\New-AiOpsSshKey.ps1 -Path C:\ProgramData\AiOpsMcp\secrets\linux_id_ed25519 -ServiceAccount '<DOMAIN>\gMSA-AIOps$'
+```
+
+**2. Install the role** (each Linux server, root). Copy `deploy/linux` and the *public* key
+(`linux_id_ed25519.pub`) to the server:
+
+```bash
+bash install-aiops-reader.sh --public-key-file linux_id_ed25519.pub --from <mcp-host-ip>
+```
+
+- The key is accepted from the `--from` address only.
+- The script tests the sshd configuration before it reloads sshd and puts the previous one back
+  if the test fails. Keep a second root session open all the same.
+- Running it again applies new parameters; its parameters always describe the complete state.
+- If the sshd configuration has `Match` blocks that depend on the connection, the script stops
+  or warns and says what to check.
+
+**3. Collect the host keys** (MCP host, elevated). The script ends by printing them, one line per key.
+Copy one line per server from that console (not from `ssh-keyscan`, which would trust the
+network), and make sure that it starts with the exact name you use in `LinuxServers`:
+
+```powershell
+Add-Content C:\ProgramData\AiOpsMcp\secrets\linux_known_hosts '<linux1-fqdn> ssh-ed25519 AAAA...' -Encoding ascii
+```
+
+**4. Configure**: run steps 6 and 7 of the quick start again with `LinuxServers`,
+`LinuxKnownHostsFile` and `LinuxIdentityFile`.
+
+**5. Check**: reconnect the LLM client, so that it sees the new tools, and have it call
+`get_linux_metrics` for every server. The preflight cannot sign in as the service, so a wrong
+`--from` address or a key that was not accepted shows only here. (`get_linux_servers` proves
+nothing: it returns the configured list.)
+
+**Another SSH port.** Write the host key line with `[<linux1-fqdn>]:2222` in place of the name,
+run the preflight as `.\deploy\Test-AiOpsPrerequisites.ps1 @p -LinuxPort 2222`, and after the
+installer set `Linux:Port` in `appsettings.Production.json`. One port applies to all servers.
+
+**Kerberos instead of a key.** For servers that are joined to the domain: install with
+`--principal 'gMSA-AIOps$@<DOMAIN-FQDN>' --from <mcp-host-ip>` and leave `LinuxIdentityFile`
+out. The server needs its host key in `/etc/krb5.keytab`, and `LinuxServers` must hold the FQDN.
+`--from` restricts nothing here. Step 1 is not needed, but the folder for the host keys is
+(elevated):
+
+```powershell
+. .\deploy\SecretFolder.ps1
+Initialize-SecretFolder -Path C:\ProgramData\AiOpsMcp\secrets -ServiceAccount '<DOMAIN>\gMSA-AIOps$'
+```
+
+This way has not been tried against a joined server yet.
+
+**What the tools do not show**
+
+- Command-line arguments of processes and of units created by `systemd-run`, because they may
+  contain passwords. Log messages are returned as logged, so what a program writes there is visible.
+- Log files outside the systemd journal, and the process behind a listening port (only root sees
+  it; the tools name the user and the systemd unit).
+- Usage of filesystems below a directory only root can enter. They are named in `error`, and the
+  status is `partial`.
+- `rebootRequired` when no package on the server keeps track of it.
+
+Every request is logged on the server: `journalctl -t aiops-reader`. `get_linux_logs` leaves
+these entries out.
+
+## 11. Zabbix and Grafana (optional)
+
+Both APIs accept only a token. `Set-AiOpsSecret.ps1` encrypts it with DPAPI, so that a copied
+file is useless on another machine, and lets only the service account, SYSTEM and
+Administrators read it. The service reads the file on every request: to replace a token, run
+the script again; no restart is needed. On the MCP host, elevated:
+
+```powershell
+.\deploy\Set-AiOpsSecret.ps1 -Path C:\ProgramData\AiOpsMcp\secrets\zabbix.token  -ServiceAccount '<DOMAIN>\gMSA-AIOps$'
+.\deploy\Set-AiOpsSecret.ps1 -Path C:\ProgramData\AiOpsMcp\secrets\grafana.token -ServiceAccount '<DOMAIN>\gMSA-AIOps$'
+```
+
+Then run steps 6 and 7 of the quick start again with the URL and token file of each. The MCP host
+must trust the certificate of the site. For an internal CA import its root certificate for the
+machine, not for yourself (elevated):
+
+```powershell
+Import-Certificate -FilePath <root-ca.cer> -CertStoreLocation Cert:\LocalMachine\Root
+```
+
+To check, reconnect the LLM client and have it call `get_zabbix_hosts` and
+`search_grafana_dashboards`. An empty answer without an error means that the account sees nothing:
+look at its group or folder permissions.
+
+**What the token may do is decided in Zabbix and Grafana**, so create accounts of their own:
+
+**Zabbix** (6.0 or later)
+
+1. *Users → User roles* (6.0: *Administration → User roles*): new role of type *User*. Clear all
+   UI elements but one (Zabbix insists on one, for example *Dashboards*) and all actions, enable API access, and set the API methods to an **allow list** with
+   exactly `event.get`, `history.get`, `host.get`, `hostgroup.get`, `item.get`, `problem.get`,
+   `trend.get` and `trigger.get`. Up to 7.x an empty list means "no restriction".
+2. User group with *Read* (not *Read-write*) on the host groups the LLM may see.
+3. User with that role, in that group only, and an API token for it with an expiry date.
+
+Parameters of item keys are shown as `[...]` unless they are known to be harmless, because
+passwords are often written there. Free text (trigger descriptions, comments, tags, text values)
+is returned as it is: use *Secret text* macros instead of literal passwords.
+
+**Grafana** (10 or later)
+
+1. *Administration → Users and access → Service accounts*: new account with the role *Viewer*.
+2. Add a token with an expiry date.
+
+A Viewer token can run any query on the data sources of its organization. The tools only run
+queries that are stored in a dashboard, with checked variable values, but whoever has the token
+is not bound by that. `get_grafana_panel_data` does not apply what Grafana does in the browser
+(transformations, ad hoc filters, time shifts) and says so in `notes`. Alerts of an external
+Prometheus or Mimir ruler are not included.

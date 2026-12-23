@@ -16,6 +16,8 @@
       - per fleet server: TCP 5985 and whether the AIOpsReader session configuration answers
       - optional: the SCOM management server (TCP 5985 and AIOpsScomReader), the embedding
         and Qdrant endpoints
+      - optional: Linux servers (TCP port, host key on file, ssh.exe, key file permissions) and the
+        Zabbix and Grafana endpoints with their token files
       - the allow-lists contain exact IP addresses (the service compares them as text)
       - the install directory's parent exists, the port is free, the publish folder is usable
 
@@ -66,11 +68,21 @@ param(
     [string]$ScomServer = '',
     [string]$EmbeddingEndpoint = '',
     [string]$QdrantEndpoint = '',
+    [string[]]$LinuxServers = @(),
+    [string]$LinuxKnownHostsFile = '',
+    [string]$LinuxIdentityFile = '',
+    [int]$LinuxPort = 22,
+    [string]$ZabbixUrl = '',
+    [string]$ZabbixTokenFile = '',
+    [string]$GrafanaUrl = '',
+    [string]$GrafanaTokenFile = '',
+    [switch]$AllowInsecureHttp,
     [int]$WinRmPort = 5985,
     [int]$TimeoutSeconds = 10
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'SecretFolder.ps1')
 $script:counts = @{ PASS = 0; WARN = 0; FAIL = 0 }
 
 function Write-Check {
@@ -159,6 +171,81 @@ function Test-HttpEndpoint {
     $reason = Test-TcpPort -HostName $uri.Host -PortNumber $uri.Port
     if ($reason) { Write-Check FAIL $Name "TCP $($uri.Host):$($uri.Port) - $reason" }
     else         { Write-Check PASS $Name "TCP $($uri.Host):$($uri.Port) reachable" }
+}
+
+# A secret file next to its rules: it exists, sits outside InstallDir (an upgrade mirrors that
+# directory) and nobody but the service, SYSTEM and Administrators owns it or has access. ssh.exe
+# applies the same rule to a private key and silently skips one that breaks it.
+function Test-SecretFile {
+    param([string]$Name, [string]$FilePath, [string]$ExpectedHeader = '', [switch]$SshKey)
+    if (-not [System.IO.Path]::IsPathRooted($FilePath)) { Write-Check FAIL $Name "'$FilePath' is not an absolute path"; return }
+    if (([System.IO.Path]::GetFullPath($FilePath) + '\').StartsWith([System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Check FAIL $Name "$FilePath is inside $InstallDir and would be deleted by an upgrade"; return
+    }
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { Write-Check FAIL $Name "$FilePath does not exist"; return }
+    try {
+        if ($ExpectedHeader -and (Get-Content -LiteralPath $FilePath -TotalCount 1) -ne $ExpectedHeader) {
+            Write-Check FAIL $Name "$FilePath was not written by Set-AiOpsSecret.ps1"; return
+        }
+        $problem = Get-SecretPathProblem -Path $FilePath
+        if ($problem) { Write-Check FAIL $Name $problem; return }
+        $acl     = Get-Acl -LiteralPath $FilePath
+        $rules   = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+        $allowed = @('S-1-5-18', 'S-1-5-32-544', (Resolve-ServiceAccount $ServiceAccount).Value)
+        $others  = @($rules | Where-Object { $_.AccessControlType -eq 'Allow' } | ForEach-Object { $_.IdentityReference.Value }) +
+                   $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value | Where-Object { $allowed -notcontains $_ } | Select-Object -Unique
+        if ($others) {
+            $remedy = 'write it again with Set-AiOpsSecret.ps1, and replace the token in case it was read'
+            if ($SshKey) { $remedy = 'ssh.exe will not use it; create the key with New-AiOpsSshKey.ps1' }
+            Write-Check FAIL $Name "$FilePath is owned by or open to $($others -join ', '): $remedy"; return
+        }
+        Write-Check PASS $Name "$FilePath (that $ServiceAccount can read it is not checked here)"
+    } catch {
+        Write-Check FAIL $Name $_.Exception.Message
+    }
+}
+
+# The certificate as the service will judge it. A root certificate that was imported for the
+# current user satisfies the handshake here, but the service only has the stores of the machine.
+function Test-Certificate {
+    param([string]$Name, [System.Uri]$Uri)
+    $client = New-Object System.Net.Sockets.TcpClient
+    $tls    = $null
+    # Whatever the system offers; before Windows Server 2019 .NET cannot be asked for that.
+    $protocols = [System.Security.Authentication.SslProtocols]::None
+    if ([Environment]::OSVersion.Version.Build -lt 17763) { $protocols = [System.Security.Authentication.SslProtocols]::Tls12 }
+    try {
+        $client.Connect($Uri.Host, $Uri.Port)
+        $client.ReceiveTimeout = $client.SendTimeout = $TimeoutSeconds * 1000
+        $tls = New-Object System.Net.Security.SslStream($client.GetStream(), $false)
+        $tls.AuthenticateAsClient($Uri.Host, $null, $protocols, $false)
+        $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain($true)
+        $chain.ChainPolicy.RevocationMode = 'NoCheck'
+        if ($chain.Build((New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($tls.RemoteCertificate)))) {
+            Write-Check PASS $Name "trusted, valid until $([datetime]::Parse($tls.RemoteCertificate.GetExpirationDateString()).ToString('yyyy-MM-dd'))"
+        } else {
+            Write-Check FAIL $Name 'trusted for you but not for this machine; import the root certificate into Cert:\LocalMachine\Root'
+        }
+    } catch {
+        $inner = $_.Exception
+        while ($inner.InnerException) { $inner = $inner.InnerException }
+        Write-Check FAIL $Name $inner.Message
+    } finally {
+        if ($tls) { $tls.Dispose() }
+        $client.Close()
+    }
+}
+
+function Test-MonitoringApi {
+    param([string]$Name, [string]$Url, [string]$TokenFile)
+    $failedBefore = $script:counts.FAIL
+    Test-HttpEndpoint -Name "$Name endpoint" -Url $Url
+    if ($Url -match '^(?i)https:' -and $script:counts.FAIL -eq $failedBefore) { Test-Certificate -Name "$Name certificate" -Uri $Url }
+    if ($Url -match '^(?i)http:' -and -not $AllowInsecureHttp) {
+        Write-Check FAIL "$Name endpoint" 'http:// would send the API token in clear text and the service refuses it; use https://, or -AllowInsecureHttp in a lab'
+    }
+    if ($TokenFile) { Test-SecretFile -Name "$Name token" -FilePath $TokenFile -ExpectedHeader 'aiops-secret:v1:dpapi-machine' }
+    else            { Write-Check FAIL "$Name token" 'no token file given; create one with Set-AiOpsSecret.ps1' }
 }
 
 $identity     = [System.Security.Principal.WindowsIdentity]::GetCurrent()
@@ -273,6 +360,45 @@ if ([bool]$EmbeddingEndpoint -ne [bool]$QdrantEndpoint) {
 }
 if ($EmbeddingEndpoint) { Test-HttpEndpoint -Name 'Embedding endpoint' -Url $EmbeddingEndpoint }
 if ($QdrantEndpoint)    { Test-HttpEndpoint -Name 'Qdrant endpoint' -Url $QdrantEndpoint }
+
+# ---- Linux servers (optional) ------------------------------------------------------------------
+
+if (@($LinuxServers).Count -gt 0) {
+    $sshDir = Join-Path $env:SystemRoot 'System32\OpenSSH'
+    if (Test-Path -LiteralPath (Join-Path $sshDir 'ssh.exe')) { Write-Check PASS 'OpenSSH client' }
+    else { Write-Check FAIL 'OpenSSH client' 'ssh.exe is missing; add the Windows capability OpenSSH.Client' }
+
+    $knownHosts = $LinuxKnownHostsFile -and (Test-Path -LiteralPath $LinuxKnownHostsFile -PathType Leaf)
+    if (-not $knownHosts) { Write-Check FAIL 'Linux host keys' "the known-hosts file '$LinuxKnownHostsFile' does not exist; without it every server is refused" }
+    else {
+        # Whoever can write to it decides which machine passes for the server.
+        $problem = Get-SecretPathProblem -Path $LinuxKnownHostsFile
+        if ($problem) { Write-Check FAIL 'Linux host keys' $problem } else { Write-Check PASS 'Linux host keys' $LinuxKnownHostsFile }
+    }
+    if ($LinuxIdentityFile) { Test-SecretFile -Name 'Linux SSH key' -FilePath $LinuxIdentityFile -SshKey }
+    else { Write-Check WARN 'Linux SSH key' 'none given: the service logs on with Kerberos, so every Linux server must be joined to the domain' }
+
+    foreach ($server in $LinuxServers) {
+        $reason = Test-TcpPort -HostName $server -PortNumber $LinuxPort
+        if ($reason) { Write-Check FAIL "$server SSH" "TCP $LinuxPort - $reason" }
+        else         { Write-Check PASS "$server SSH" "TCP $LinuxPort reachable" }
+        if ($knownHosts -and (Test-Path -LiteralPath (Join-Path $sshDir 'ssh-keygen.exe'))) {
+            $entry = $server
+            if ($LinuxPort -ne 22) { $entry = "[$server]:$LinuxPort" }
+            # Windows PowerShell 5.1 turns a line on stderr into an exception under 'Stop'.
+            $ErrorActionPreference = 'Continue'
+            $found = & (Join-Path $sshDir 'ssh-keygen.exe') -F $entry -f $LinuxKnownHostsFile 2>$null
+            $ErrorActionPreference = 'Stop'
+            if ($found) { Write-Check PASS "$server host key" 'on file' }
+            else        { Write-Check FAIL "$server host key" "no entry for '$entry' in $LinuxKnownHostsFile (deploy/README.md section 10)" }
+        }
+    }
+}
+
+# ---- Zabbix and Grafana (optional) -------------------------------------------------------------
+
+if ($ZabbixUrl)  { Test-MonitoringApi -Name 'Zabbix' -Url $ZabbixUrl -TokenFile $ZabbixTokenFile }
+if ($GrafanaUrl) { Test-MonitoringApi -Name 'Grafana' -Url $GrafanaUrl -TokenFile $GrafanaTokenFile }
 
 # ---- allow-lists ------------------------------------------------------------------------------
 
