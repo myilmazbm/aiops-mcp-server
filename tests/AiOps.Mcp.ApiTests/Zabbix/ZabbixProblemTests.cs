@@ -50,7 +50,8 @@ public class ZabbixProblemTests(ZabbixServer server)
     [SkippableFact]
     public async Task Problems_of_a_disabled_host_do_not_use_up_the_list()
     {
-        server.Require(Preparation.Problems);
+        // Without the maintenance its problem would be the newest one that shows.
+        server.Require(Preparation.Problems, Preparation.Maintenance);
 
         var result = await server.ProblemsAsync(group: "ApiTest-Other", max: 1);
 

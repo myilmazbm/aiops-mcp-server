@@ -184,9 +184,14 @@ public sealed class ZabbixServer : IAsyncLifetime
         await CreateItemsAsync();
         await CreateAccountAsync(groups);
 
-        // Created last: once its values are accepted, the server knows all the others as well.
-        await CreateItemAsync("apitest-srv1", "Sentinel", "api.sentinel", 3);
-        await _trapper.DeliverAsync("apitest-srv1", "api.sentinel", (DateTimeOffset.UtcNow, "1"));
+        // Created last: once its value is accepted, the server knows all the other items as well. It reads
+        // the triggers after the items, so only the second one, which it finds with a later refresh, proves
+        // that it knows them too. A value that arrives before its trigger never raises a problem.
+        foreach (var key in new[] { "api.sentinel1", "api.sentinel2" })
+        {
+            await CreateItemAsync("apitest-srv1", key, key, 3);
+            await _trapper.DeliverAsync("apitest-srv1", key, (DateTimeOffset.UtcNow, "1"));
+        }
 
         Options = OptionsFor(root, TokenVariable);
         await Task.WhenAll(
@@ -350,21 +355,15 @@ public sealed class ZabbixServer : IAsyncLifetime
         await SendAsync("done", "0");
         await EventAsync("done", "has recovered", e => Text(e, "r_eventid") is not (null or "0"));
 
-        await Task.WhenAll(
-            AcknowledgeAsync(),
-            _preparations.RunAsync(Preparation.FailingItem, BreakItemAsync),
-            _preparations.RunAsync(Preparation.Maintenance, StartMaintenanceAsync));
-    }
-
-    /// <summary>
-    /// One after the other: while a new database has no acknowledgement yet, requests at the same time
-    /// all create the row that counts them, and all but one fail with a database error.
-    /// </summary>
-    private async Task AcknowledgeAsync()
-    {
+        // One after the other: while a new database has no acknowledgement yet, requests at the same time
+        // all create the row that counts them, and all but one fail with a database error. The maintenance
+        // comes later because the server of Zabbix 8.0 writes such rows itself when it starts.
         await _preparations.RunAsync(Preparation.Updates, UpdateDiskAsync);
         await _preparations.RunAsync(Preparation.Suppression, SuppressAsync);
         await _preparations.RunAsync(Preparation.Ranking, RankAsync);
+        await Task.WhenAll(
+            _preparations.RunAsync(Preparation.FailingItem, BreakItemAsync),
+            _preparations.RunAsync(Preparation.Maintenance, StartMaintenanceAsync));
     }
 
     private async Task RaiseAsync(string alarm)
