@@ -105,7 +105,10 @@ public sealed record ZabbixProblemDetailDto
     /// <summary>Set when Zabbix currently cannot evaluate the trigger.</summary>
     public string? TriggerError { get; init; }
 
-    /// <summary>Triggers this one depends on. One of them in problem state is the more likely cause.</summary>
+    /// <summary>
+    /// Triggers this one depends on. One of them in problem state is the more likely cause. Zabbix
+    /// leaves out those on hosts the API account may not see, so an empty list does not rule one out.
+    /// </summary>
     public IReadOnlyList<ZabbixDependencyDto> DependsOn { get; init; } = [];
 
     public IReadOnlyList<ZabbixItemValueDto> Items { get; init; } = [];

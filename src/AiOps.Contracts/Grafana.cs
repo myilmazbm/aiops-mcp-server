@@ -85,6 +85,8 @@ public sealed record GetGrafanaDashboardResult
     public string? Error { get; init; }
     public string? Uid { get; init; }
     public string? Title { get; init; }
+
+    /// <summary>"General" for a dashboard at the root, where the search has null.</summary>
     public string? Folder { get; init; }
 
     /// <summary>True when panels, variables or queries were left out because of the caps.</summary>
