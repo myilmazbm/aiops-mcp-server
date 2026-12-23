@@ -41,8 +41,10 @@ readonly account=aiops-reader
 readonly home=/etc/aiops-reader
 readonly role_dir=/opt/aiops-reader/bin
 readonly keys=/etc/ssh/aiops-reader.authorized_keys
-# The file itself: renaming over a symbolic link would replace the link.
+# The file itself: renaming over a symbolic link would replace the link. SUSE 16 keeps the file
+# of the package below /usr/etc, and sshd reads that one while there is none in /etc/ssh.
 config=$(readlink -f /etc/ssh/sshd_config)
+[[ -e $config || ! -e /usr/etc/ssh/sshd_config ]] || config=/usr/etc/ssh/sshd_config
 readonly config
 readonly dropin=/etc/ssh/sshd_config.d/00-aiops-reader.conf
 readonly begin='# BEGIN aiops-reader, managed by install-aiops-reader.sh'
@@ -105,11 +107,15 @@ use_dropin=false
 if grep -Eiq '^[[:space:]]*Include[[:space:]].*/etc/ssh/sshd_config\.d/\*\.conf' "$config"; then
   use_dropin=true
 fi
+# An update of the package can take a block out of its file, but not the ways to sign in, which
+# would then lead to a shell.
+$use_dropin || [[ $config != /usr/etc/* ]] ||
+  die "$config does not include ${dropin%/*}/*.conf; copy it to /etc/ssh first, sshd then reads the copy"
 
 # sshd tells the outcome of its settings only for a connection it is given. If another block
 # depends on the client address, the outcome for a made-up address proves nothing: that block
 # could give the account a shell from the network of the MCP host.
-conditional=$(cat "$config" "${dropin%/*}"/*.conf 2>/dev/null |
+conditional=$(cat "$config" "${dropin%/*}"/*.conf /usr/etc/ssh/sshd_config.d/*.conf 2>/dev/null |
   grep -Ei '^[[:space:]]*Match[[:space:]=](.*[[:space:]])?(Address|Host|LocalAddress|LocalPort|RDomain)[[:space:]=]')
 if [[ -n $conditional && ( -z $from || $from == */* ) ]]; then
   echo "$conditional" >&2

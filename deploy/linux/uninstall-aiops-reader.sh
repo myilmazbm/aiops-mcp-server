@@ -10,8 +10,10 @@ set -u -o pipefail
 
 readonly account=aiops-reader
 readonly home=/etc/aiops-reader
-# The file itself: renaming over a symbolic link would replace the link.
+# The file itself: renaming over a symbolic link would replace the link. SUSE 16 keeps the file
+# of the package below /usr/etc, and sshd reads that one while there is none in /etc/ssh.
 config=$(readlink -f /etc/ssh/sshd_config)
+[[ -e $config || ! -e /usr/etc/ssh/sshd_config ]] || config=/usr/etc/ssh/sshd_config
 readonly config
 readonly dropin=/etc/ssh/sshd_config.d/00-aiops-reader.conf
 readonly begin='# BEGIN aiops-reader, managed by install-aiops-reader.sh'
