@@ -1,6 +1,5 @@
 using AiOps.Mcp;
 using AiOps.Mcp.Inventory;
-using AiOps.Mcp.Inventory.Search;
 using AiOps.Mcp.Remoting;
 using AiOps.Mcp.Tools;
 using AiOps.Mcp.Tools.Grafana;
@@ -126,7 +125,6 @@ finally
 static void AddCoreServices(IServiceCollection services, IConfiguration configuration)
 {
     services.Configure<RemotingOptions>(configuration.GetSection(RemotingOptions.SectionName));
-    services.Configure<InventoryOptions>(configuration.GetSection(InventoryOptions.SectionName));
     services.Configure<AiOps.Mcp.Directory.DirectoryOptions>(configuration.GetSection(AiOps.Mcp.Directory.DirectoryOptions.SectionName));
     services.Configure<AiOps.Mcp.Tools.Scom.ScomOptions>(configuration.GetSection(AiOps.Mcp.Tools.Scom.ScomOptions.SectionName));
     services.AddSingleton<AiOps.Mcp.Directory.IDirectoryGateway, AiOps.Mcp.Directory.LdapDirectoryGateway>();
@@ -134,27 +132,7 @@ static void AddCoreServices(IServiceCollection services, IConfiguration configur
     services.AddSingleton<PsSessionPool>();
     services.AddSingleton<IRemoteExecutor, JeaRemoteExecutor>();
     services.AddSingleton<AiOps.Mcp.Tools.GetCounters.CounterNameTableCache>();
-    services.AddSingleton<InventoryCollector>();
-    services.AddSingleton<IInventoryRepository, SqlInventoryRepository>();
-    services.AddHostedService<NightlyInventoryService>();
-
-    // Named client + singleton service (not a typed client): the singleton indexer would
-    // otherwise capture one HttpClient/handler for the process lifetime.
-    services.AddHttpClient(OpenAiCompatibleEmbeddingClient.HttpClientName, client =>
-    {
-        client.Timeout = TimeSpan.FromSeconds(30);
-        // The endpoint is unauthenticated plain HTTP; without this cap a hostile/broken
-        // response could buffer up to the 2 GiB framework default and OOM the host.
-        // A bge-m3 batch is well under 16 MB.
-        client.MaxResponseContentBufferSize = 16 * 1024 * 1024;
-    });
-    services.AddSingleton<IEmbeddingClient, OpenAiCompatibleEmbeddingClient>();
-    services.AddSingleton<IVectorIndex, QdrantVectorIndex>();
-    var searchConfigured = configuration.GetSection(InventoryOptions.SectionName).Get<InventoryOptions>()?.SearchConfigured == true;
-    if (searchConfigured)
-        services.AddSingleton<IInventoryIndexer, QdrantInventoryIndexer>();
-    else
-        services.AddSingleton<IInventoryIndexer, NoOpInventoryIndexer>();
+    services.AddInventory(configuration);
 
     // Token-authenticated monitoring APIs. Redirects are not followed: the bearer token would
     // have to be re-sent to wherever the answer points.

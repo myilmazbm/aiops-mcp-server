@@ -36,9 +36,9 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
     }
 
     private static SqlInventoryRepository CreateRepository()
-        => new(
+        => new(new InventoryDatabase(
             Options.Create(new InventoryOptions { SqlConnectionString = ConnectionString }),
-            NullLogger<SqlInventoryRepository>.Instance);
+            NullLogger<InventoryDatabase>.Instance));
 
     private static void RunOnMaster(string sql)
     {
