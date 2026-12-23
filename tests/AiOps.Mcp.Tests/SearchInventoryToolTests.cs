@@ -77,6 +77,17 @@ public class SearchInventoryToolTests
     }
 
     [Fact]
+    public async Task Before_the_first_sweep_the_error_says_what_is_missing()
+    {
+        _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>()).Returns([new[] { 1f }]);
+        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>()).Returns((IReadOnlyList<VectorHit>?)null);
+
+        var ex = await Assert.ThrowsAsync<McpException>(() => Call("query"));
+
+        Assert.Contains("nightly inventory sweep", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Without_linux_servers_the_answer_is_what_it_was()
     {
         _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>()).Returns([new[] { 1f }]);

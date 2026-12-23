@@ -11,7 +11,8 @@ namespace AiOps.Mcp.Inventory;
 public sealed class InventoryDatabase(IOptions<InventoryOptions> options, ILogger<InventoryDatabase> logger)
 {
     private readonly string? _connectionString = options.Value.SqlConnectionString;
-    private readonly MigrationGate _migration = new(() => Migrate(options.Value.SqlConnectionString!, logger), TimeProvider.System);
+    private readonly SetupGate _schema = new(
+        "Inventory schema migration failed recently and is in cooldown; not retried for every server.", TimeProvider.System);
 
     public bool Configured => !string.IsNullOrEmpty(_connectionString);
 
@@ -21,7 +22,11 @@ public sealed class InventoryDatabase(IOptions<InventoryOptions> options, ILogge
         if (!Configured)
             throw new InvalidOperationException("Inventory:SqlConnectionString is not configured.");
 
-        await _migration.EnsureAsync(cancellationToken).ConfigureAwait(false);
+        await _schema.EnsureAsync(_ =>
+        {
+            Migrate(_connectionString!, logger);
+            return Task.CompletedTask;
+        }, cancellationToken).ConfigureAwait(false);
 
         var connection = new SqlConnection(_connectionString);
         try

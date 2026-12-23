@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using Grpc.Core;
 using Microsoft.Extensions.Options;
 using Qdrant.Client;
 using Qdrant.Client.Grpc;
@@ -26,24 +27,43 @@ public interface IVectorIndex
     /// False when no Linux servers are configured. Points left from a time when there were some
     /// must not count toward the limit, because no sweep removes them any more.
     /// </param>
-    Task<IReadOnlyList<VectorHit>> SearchAsync(float[] vector, int limit, bool includeLinux, CancellationToken cancellationToken);
+    /// <returns>Null while there is no collection: the sweep creates it.</returns>
+    Task<IReadOnlyList<VectorHit>?> SearchAsync(float[] vector, int limit, bool includeLinux, CancellationToken cancellationToken);
 }
 
 /// <summary>
 /// Qdrant-backed index of inventory summary embeddings: one point per server, upserted
 /// by deterministic id (no history, mirrors the SQL snapshot semantics).
 /// </summary>
-public sealed class QdrantVectorIndex(IOptions<InventoryOptions> options, ILogger<QdrantVectorIndex> logger) : IVectorIndex
+public sealed class QdrantVectorIndex : IVectorIndex
 {
-    private readonly InventoryOptions _options = options.Value;
-    private readonly Lazy<QdrantClient> _client = new(() =>
-    {
-        var uri = new Uri(options.Value.QdrantEndpoint!, UriKind.Absolute);
-        return new QdrantClient(uri.Host, uri.Port, https: uri.Scheme == "https");
-    });
+    /// <summary>
+    /// The client has no limit of its own. Without one, a Qdrant that accepts connections but
+    /// never answers would hold the nightly sweep forever, and no later night would start.
+    /// </summary>
+    private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(30);
 
-    private readonly SemaphoreSlim _collectionGate = new(1, 1);
-    private volatile bool _collectionEnsured;
+    private readonly InventoryOptions _options;
+    private readonly ILogger<QdrantVectorIndex> _logger;
+    private readonly Lazy<QdrantClient> _client;
+    private readonly SetupGate _collection = new(
+        "Qdrant failed recently and is in cooldown; not asked again for every server.", TimeProvider.System);
+
+    public QdrantVectorIndex(IOptions<InventoryOptions> options, ILogger<QdrantVectorIndex> logger)
+        : this(options, logger, CallTimeout)
+    {
+    }
+
+    internal QdrantVectorIndex(IOptions<InventoryOptions> options, ILogger<QdrantVectorIndex> logger, TimeSpan callTimeout)
+    {
+        _options = options.Value;
+        _logger = logger;
+        _client = new(() =>
+        {
+            var uri = new Uri(_options.QdrantEndpoint!, UriKind.Absolute);
+            return new QdrantClient(uri.Host, uri.Port, https: uri.Scheme == "https", grpcTimeout: callTimeout);
+        });
+    }
 
     /// <summary>
     /// Deterministic point id from the server name. Uppercased invariantly first, so
@@ -59,8 +79,6 @@ public sealed class QdrantVectorIndex(IOptions<InventoryOptions> options, ILogge
     public async Task UpsertAsync(
         string server, string? platform, float[] vector, string summary, DateTimeOffset collectedAt, CancellationToken cancellationToken)
     {
-        await EnsureCollectionAsync(vector.Length, cancellationToken).ConfigureAwait(false);
-
         var point = new PointStruct
         {
             Id = PointId(server, platform),
@@ -72,8 +90,22 @@ public sealed class QdrantVectorIndex(IOptions<InventoryOptions> options, ILogge
         if (platform is not null)
             point.Payload["platform"] = platform;
 
-        await _client.Value.UpsertAsync(_options.QdrantCollection, [point], cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
+        try
+        {
+            await UpsertAsync().ConfigureAwait(false);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.NotFound)
+        {
+            // The collection was removed since the check, for example with the storage of Qdrant.
+            _collection.Reset();
+            await UpsertAsync().ConfigureAwait(false);
+        }
+
+        async Task UpsertAsync()
+        {
+            await _collection.EnsureAsync(ct => CreateCollectionAsync(vector.Length, ct), cancellationToken).ConfigureAwait(false);
+            await _client.Value.UpsertAsync(_options.QdrantCollection, [point], cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
     }
 
     public async Task DeleteAsync(string server, string? platform, CancellationToken cancellationToken)
@@ -85,13 +117,21 @@ public sealed class QdrantVectorIndex(IOptions<InventoryOptions> options, ILogge
         }
     }
 
-    public async Task<IReadOnlyList<VectorHit>> SearchAsync(float[] vector, int limit, bool includeLinux, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<VectorHit>?> SearchAsync(float[] vector, int limit, bool includeLinux, CancellationToken cancellationToken)
     {
         // Only the points of Linux servers have the field.
         var filter = includeLinux ? null : new Filter { Must = { Conditions.IsEmpty("platform") } };
-        var hits = await _client.Value.SearchAsync(
-            _options.QdrantCollection, vector, filter, limit: (ulong)limit, cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
+        IReadOnlyList<ScoredPoint> hits;
+        try
+        {
+            hits = await _client.Value.SearchAsync(
+                _options.QdrantCollection, vector, filter, limit: (ulong)limit, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.NotFound)
+        {
+            return null;
+        }
 
         return hits.Select(hit =>
         {
@@ -108,32 +148,16 @@ public sealed class QdrantVectorIndex(IOptions<InventoryOptions> options, ILogge
         }).ToList();
     }
 
-    private async Task EnsureCollectionAsync(int vectorSize, CancellationToken cancellationToken)
+    private async Task CreateCollectionAsync(int vectorSize, CancellationToken cancellationToken)
     {
-        if (_collectionEnsured)
+        if (await _client.Value.CollectionExistsAsync(_options.QdrantCollection, cancellationToken).ConfigureAwait(false))
             return;
 
-        await _collectionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (_collectionEnsured)
-                return;
-
-            if (!await _client.Value.CollectionExistsAsync(_options.QdrantCollection, cancellationToken).ConfigureAwait(false))
-            {
-                await _client.Value.CreateCollectionAsync(
-                    _options.QdrantCollection,
-                    new VectorParams { Size = (ulong)vectorSize, Distance = Distance.Cosine },
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
-                logger.LogInformation(
-                    "Created Qdrant collection {Collection} (dim {Dim}, cosine)", _options.QdrantCollection, vectorSize);
-            }
-
-            _collectionEnsured = true;
-        }
-        finally
-        {
-            _collectionGate.Release();
-        }
+        await _client.Value.CreateCollectionAsync(
+            _options.QdrantCollection,
+            new VectorParams { Size = (ulong)vectorSize, Distance = Distance.Cosine },
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+        _logger.LogInformation(
+            "Created Qdrant collection {Collection} (dim {Dim}, cosine)", _options.QdrantCollection, vectorSize);
     }
 }

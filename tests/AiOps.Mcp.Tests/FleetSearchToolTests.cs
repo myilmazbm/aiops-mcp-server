@@ -183,6 +183,20 @@ public class FleetSearchToolTests
     }
 
     [Fact]
+    public async Task Before_the_first_sweep_there_is_no_data_rather_than_a_failure()
+    {
+        Similar();
+        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>()).Returns((IReadOnlyList<VectorHit>?)null);
+
+        var result = await Call("nginx");
+        Assert.Equal("lnx01", Assert.Single(result.Results).Server);
+        Assert.Contains("no index yet", Assert.Single(result.Notes!), StringComparison.Ordinal);
+
+        var error = await Assert.ThrowsAsync<McpException>(() => Call("nginx", new FakeStoredInventory { Configured = false }));
+        Assert.Contains("no index yet", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Nothing_configured_and_blank_queries_are_explained()
     {
         var error = await Assert.ThrowsAsync<McpException>(() => Call("nginx", new FakeStoredInventory { Configured = false }, similarity: false));

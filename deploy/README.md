@@ -526,6 +526,16 @@ $env:AIOPS_SQL_CONNECTION = 'Server=<sql-server>;Database=AiOpsInventory;Integra
 dotnet test tests/AiOps.Mcp.LabTests
 ```
 
+The tests of the inventory storage need no fleet server: only a SQL Server with an account that may
+create databases there, and a Qdrant. Each test creates a database or a collection with a name of its
+own and removes it again:
+
+```powershell
+$env:AIOPS_SQL_SERVER = '<sql-server>'
+$env:AIOPS_QDRANT_ENDPOINT = 'http://<qdrant-host>:6334'
+dotnet test tests/AiOps.Mcp.LabTests --filter "SqlInventoryRepositoryTests|QdrantVectorIndexTests"
+```
+
 ## 10. Linux servers (optional)
 
 Enables `get_linux_servers`, `get_linux_logs`, `get_linux_metrics` and `get_linux_inventory` for

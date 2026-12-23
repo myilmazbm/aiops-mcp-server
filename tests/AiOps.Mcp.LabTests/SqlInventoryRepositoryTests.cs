@@ -1,6 +1,7 @@
 using AiOps.Contracts;
 using AiOps.Mcp.Inventory;
 using AiOps.Mcp.Inventory.Search;
+using AiOps.Mcp.Tools.Linux;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -8,44 +9,49 @@ using Microsoft.Extensions.Options;
 namespace AiOps.Mcp.LabTests;
 
 /// <summary>
-/// Real-database tests for the inventory repository (DbUp migration + MERGE upsert)
-/// against SQL Server LocalDB. Skipped when LocalDB is not installed. Not run in CI.
+/// Real-database tests for the inventory (DbUp migrations, MERGE upserts, search) against
+/// SQL Server LocalDB, or the server in AIOPS_SQL_SERVER, where the account that runs them must
+/// be allowed to create databases. Every test creates a database of its own and drops it; no
+/// other one is touched. Skipped without a server. Not run in CI.
 /// </summary>
 public sealed class SqlInventoryRepositoryTests : IDisposable
 {
-    private const string MasterConnectionString =
-        @"Server=(localdb)\MSSQLLocalDB;Database=master;Integrated Security=true";
-    private const string DatabaseName = "AiOpsInventoryLabTest";
-    private const string ConnectionString =
-        $@"Server=(localdb)\MSSQLLocalDB;Database={DatabaseName};Integrated Security=true";
+    private static readonly string? Server = Environment.GetEnvironmentVariable("AIOPS_SQL_SERVER");
 
-    private static bool LocalDbAvailable
+    private static readonly Lazy<bool> Available = new(() =>
     {
-        get
+        try
         {
-            try
-            {
-                using var connection = new SqlConnection(MasterConnectionString);
-                connection.Open();
-                return true;
-            }
-            catch (Exception)
-            {
-                return false;
-            }
+            using var connection = new SqlConnection(ConnectionTo("master"));
+            connection.Open();
+            return true;
         }
-    }
+        // A server that was asked for and does not answer is a failure, not a reason to skip.
+        catch (Exception) when (string.IsNullOrEmpty(Server))
+        {
+            return false;
+        }
+    });
 
-    private static InventoryDatabase CreateDatabase()
+    // Not a fixed name: on a shared server, dropping it could hit the database of somebody else.
+    private readonly string _databaseName = $"AiOpsInventoryLabTest_{Guid.NewGuid():N}";
+
+    private string ConnectionString => ConnectionTo(_databaseName);
+
+    /// <summary>With the options that Install-AiOpsMcp.ps1 writes.</summary>
+    private static string ConnectionTo(string database)
+        => $"Server={(string.IsNullOrEmpty(Server) ? @"(localdb)\MSSQLLocalDB" : Server)};Database={database};Integrated Security=true;TrustServerCertificate=true";
+
+    private InventoryDatabase CreateDatabase()
         => new(
             Options.Create(new InventoryOptions { SqlConnectionString = ConnectionString }),
             NullLogger<InventoryDatabase>.Instance);
 
-    private static SqlInventoryRepository CreateRepository() => new(CreateDatabase());
+    private SqlInventoryRepository CreateRepository() => new(CreateDatabase());
 
     private static void RunOnMaster(string sql)
     {
-        using var connection = new SqlConnection(MasterConnectionString);
+        using var connection = new SqlConnection(ConnectionTo("master"));
         connection.Open();
         using var command = connection.CreateCommand();
         command.CommandText = sql;
@@ -54,26 +60,21 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
 
     public SqlInventoryRepositoryTests()
     {
-        if (!LocalDbAvailable)
-            return;
-
-        RunOnMaster($"""
-            IF DB_ID(N'{DatabaseName}') IS NULL
-                CREATE DATABASE {DatabaseName} COLLATE SQL_Latin1_General_CP1_CI_AS;
-            """);
+        if (Available.Value)
+            RunOnMaster($"CREATE DATABASE {_databaseName} COLLATE SQL_Latin1_General_CP1_CI_AS;");
     }
 
     public void Dispose()
     {
-        if (!LocalDbAvailable)
+        if (!Available.Value)
             return;
 
         SqlConnection.ClearAllPools();
         RunOnMaster($"""
-            IF DB_ID(N'{DatabaseName}') IS NOT NULL
+            IF DB_ID(N'{_databaseName}') IS NOT NULL
             BEGIN
-                ALTER DATABASE {DatabaseName} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
-                DROP DATABASE {DatabaseName};
+                ALTER DATABASE {_databaseName} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+                DROP DATABASE {_databaseName};
             END
             """);
     }
@@ -86,7 +87,7 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
         Software = [new SoftwareDto { Name = "App", Version = "1.0" }],
     };
 
-    private static (int Rows, string? ServicesJson) ReadRow(string server)
+    private (int Rows, string? ServicesJson) ReadRow(string server)
     {
         using var connection = new SqlConnection(ConnectionString);
         connection.Open();
@@ -101,7 +102,7 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
     [SkippableFact]
     public async Task Migration_and_upsert_round_trip()
     {
-        Skip.IfNot(LocalDbAvailable, "LocalDB not available");
+        Skip.IfNot(Available.Value, "No SQL Server");
         var repository = CreateRepository();
 
         // Insert path (also applies the DbUp migration on first touch)
@@ -121,7 +122,7 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
     [SkippableFact]
     public async Task Concurrent_upserts_for_the_same_server_do_not_violate_the_primary_key()
     {
-        Skip.IfNot(LocalDbAvailable, "LocalDB not available");
+        Skip.IfNot(Available.Value, "No SQL Server");
         var repository = CreateRepository();
 
         // Without HOLDLOCK on the MERGE this races into duplicate-key errors.
@@ -135,7 +136,7 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
     [SkippableFact]
     public async Task A_failed_section_keeps_the_previous_good_value_on_update()
     {
-        Skip.IfNot(LocalDbAvailable, "LocalDB not available");
+        Skip.IfNot(Available.Value, "No SQL Server");
         var repository = CreateRepository();
 
         await repository.UpsertAsync(Snapshot("SRV-KEEP", "WinRM"), CancellationToken.None);
@@ -160,7 +161,7 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
     [SkippableFact]
     public async Task Sections_not_collected_are_stored_as_null()
     {
-        Skip.IfNot(LocalDbAvailable, "LocalDB not available");
+        Skip.IfNot(Available.Value, "No SQL Server");
         var repository = CreateRepository();
 
         await repository.UpsertAsync(
@@ -189,7 +190,7 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
     [SkippableFact]
     public async Task Linux_snapshot_round_trip()
     {
-        Skip.IfNot(LocalDbAvailable, "LocalDB not available");
+        Skip.IfNot(Available.Value, "No SQL Server");
         var repository = new SqlLinuxInventoryRepository(CreateDatabase());
         var night = new DateTimeOffset(2026, 12, 20, 2, 0, 0, TimeSpan.FromHours(3));
 
@@ -219,7 +220,7 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
     [SkippableFact]
     public async Task A_database_of_an_earlier_version_gets_the_linux_table_and_keeps_its_rows()
     {
-        Skip.IfNot(LocalDbAvailable, "LocalDB not available");
+        Skip.IfNot(Available.Value, "No SQL Server");
         await CreateRepository().UpsertAsync(Snapshot("SRV-OLD", "WinRM"), CancellationToken.None);
         await using (var connection = new SqlConnection(ConnectionString))
         {
@@ -237,7 +238,7 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
     [SkippableFact]
     public async Task The_search_reads_both_tables()
     {
-        Skip.IfNot(LocalDbAvailable, "LocalDB not available");
+        Skip.IfNot(Available.Value, "No SQL Server");
         var database = CreateDatabase();
         var night = new DateTimeOffset(2026, 12, 20, 2, 0, 0, TimeSpan.Zero);
         // One name, two servers.
@@ -254,5 +255,47 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
         Assert.Contains("ss is not installed", rows[0].Notes);
         Assert.Contains("WinRM", rows[1].Services);
         Assert.Null(rows[1].Notes);
+    }
+
+    // --- One night, from the answer of the role to the answer of the tool ---
+
+    private async Task<SearchInventoryResult> SearchAsync(InventoryDatabase database, string[] servers, string query)
+        => await FleetSearchTool.SearchInventory(
+            null!, null!, new SqlStoredInventory(database), // no Qdrant: only the literal search
+            Options.Create(new InventoryOptions { SqlConnectionString = ConnectionString }),
+            Options.Create(new LinuxOptions { Servers = servers }), NullLoggerFactory.Instance, query, CancellationToken.None);
+
+    [SkippableFact]
+    public async Task A_night_is_stored_searched_and_forgotten()
+    {
+        Skip.IfNot(Available.Value, "No SQL Server");
+        var database = CreateDatabase();
+        // As many packages as the largest installations have.
+        var many = Enumerable.Range(0, 4000).Select(i => $"package-{i:D4}\t1.{i}-1.el9").ToArray();
+
+        Task SweepAsync(string[] servers, Func<string, LinuxCallResult> answer) => new LinuxInventorySweep(
+            new FakeLinuxRole(answer), new SqlLinuxInventoryRepository(database), new NoOpInventoryIndexer(),
+            Options.Create(new LinuxOptions { Servers = servers, KnownHostsFile = @"C:\known_hosts" }),
+            NullLogger<LinuxInventorySweep>.Instance).SweepOnceAsync(CancellationToken.None);
+
+        string[] servers = ["lnx01.contoso.local", "lnx02.contoso.local", "lnx03.contoso.local"];
+        await SweepAsync(servers, s => s.StartsWith("lnx03", StringComparison.Ordinal)
+            ? FakeLinuxRole.Unreachable(s)
+            : FakeLinuxRole.Healthy(s, s.StartsWith("lnx01", StringComparison.Ordinal) ? [.. many, "libstdc++\t11.5.0-5.el9"] : ["openssl-libs\t3.2.2-6.el9"]));
+
+        // "+" is an escape sequence in the stored JSON.
+        var found = await SearchAsync(database, servers, "\"libstdc++\"");
+        var hit = Assert.Single(found.Results);
+        Assert.Equal(("lnx01.contoso.local", "linux"), (hit.Server, hit.Platform));
+        Assert.Equal("software libstdc++ 11.5.0-5.el9", Assert.Single(hit.Matches!));
+        Assert.Contains(found.Notes!, n => n.Contains("No stored inventory yet: lnx03.contoso.local", StringComparison.Ordinal));
+        Assert.Equal(2, (await SearchAsync(database, servers, "\"port 22\"")).ServersWithMatches);
+
+        // The next night no server can list its packages and the first has left the configuration.
+        await SweepAsync(servers[1..], s => FakeLinuxRole.Healthy(s));
+        found = await SearchAsync(database, servers[1..], "\"openssl 3.2.2\"");
+        Assert.Equal("lnx02.contoso.local", Assert.Single(found.Results).Server);
+        Assert.Contains(found.Notes!, n => n.StartsWith("Incomplete: lnx02.contoso.local (software: rows of", StringComparison.Ordinal));
+        Assert.Equal(servers[1..], (await new SqlLinuxInventoryRepository(database).ListServersAsync(CancellationToken.None)).Order());
     }
 }
