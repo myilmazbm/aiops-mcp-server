@@ -400,9 +400,9 @@ removes the account, the role and its sshd settings, and reloads sshd.
 
 Take the server out of `Linux:Servers` as well: the next nightly sweep then removes its stored
 inventory. When the list becomes empty there is no such sweep any more, and the rows stay until
-you delete them. With `search_inventory`, delete the Qdrant collection (`aiops-inventory`) too, before
-you restart the service: leftover Linux entries take places in the results, and the next sweep of the
-Windows servers fills a new collection.
+you delete them. The entries in Qdrant stay too, but `search_inventory` leaves them out. To remove
+them, delete the collection (`aiops-inventory`) and restart the service: the next sweep of the Windows
+servers fills a new one.
 
 ```powershell
 sqlcmd -S <sql-server> -E -d AiOpsInventory -Q 'DELETE FROM dbo.LinuxInventory'
@@ -472,9 +472,10 @@ there, or `--from` names another address than the one the MCP host connects from
 `journalctl -u sshd` (`-u ssh` on Debian and Ubuntu) and `journalctl -t aiops-reader`.
 
 **`search_inventory` does not find a Linux server or one of its packages.** The nightly sweep fills
-the inventory, so a new server appears after the next run. The `notes` of the answer name servers
-without a snapshot, with an incomplete one, and with one older than two days. The reason is in the
-newest file in `C:\AiOpsMcp\logs`: look for *Linux sweep* and *Inventory of <server> is incomplete*.
+the inventory, so a new server appears after the next run. Search for the name in double quotes: the
+`notes` of the answer then name up to ten servers without a snapshot, with an incomplete one, and
+with one older than two days. The reason is in the newest file in `C:\AiOpsMcp\logs`: look for
+*Linux sweep* and *Inventory of <server> is incomplete*.
 
 **Zabbix answers "Not authorized" although the token is right.** Apache may drop the
 `Authorization` header: set `CGIPassAuth On`. Behind an nginx proxy:

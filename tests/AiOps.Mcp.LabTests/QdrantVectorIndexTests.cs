@@ -65,7 +65,7 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
         await index.UpsertAsync("SQL01", null, [1f, 0f, 0f, 0f], "server: SQL01\nsoftware: SQL Server", collectedAt, CancellationToken.None);
         await index.UpsertAsync("WEB01", null, [0f, 1f, 0f, 0f], "server: WEB01\nsoftware: IIS", collectedAt, CancellationToken.None);
 
-        var hits = await index.SearchAsync([0.9f, 0.1f, 0f, 0f], limit: 2, CancellationToken.None);
+        var hits = await index.SearchAsync([0.9f, 0.1f, 0f, 0f], limit: 2, includeLinux: false, CancellationToken.None);
 
         Assert.Equal(2, hits.Count);
         Assert.Equal("SQL01", hits[0].Server); // closest first
@@ -84,7 +84,7 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
         await index.UpsertAsync("srv1.contoso.local", null, [1f, 0f, 0f, 0f], "old summary", now, CancellationToken.None);
         await index.UpsertAsync("SRV1.CONTOSO.LOCAL", null, [1f, 0f, 0f, 0f], "new summary", now, CancellationToken.None);
 
-        var hits = await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, CancellationToken.None);
+        var hits = await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, includeLinux: true, CancellationToken.None);
 
         var hit = Assert.Single(hits); // one point, not two
         Assert.Equal("new summary", hit.Summary);
@@ -102,11 +102,16 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
 
         await index.UpsertAsync("web01", null, [1f, 0f, 0f, 0f], "windows summary", now, CancellationToken.None);
         await index.UpsertAsync("web01", "linux", [1f, 0f, 0f, 0f], "linux summary", now, CancellationToken.None);
-        var hits = await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, CancellationToken.None);
-        Assert.Equal([null, "linux"], hits.Select(h => h.Platform).Order());
+        await index.UpsertAsync("lnx01", "linux", [1f, 0f, 0f, 0f], "linux summary", now, CancellationToken.None);
+        var hits = await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, includeLinux: true, CancellationToken.None);
+        Assert.Equal([null, "linux", "linux"], hits.Select(h => h.Platform).Order());
+
+        // Left out before the limit applies.
+        hits = await index.SearchAsync([1f, 0f, 0f, 0f], limit: 1, includeLinux: false, CancellationToken.None);
+        Assert.Equal("windows summary", Assert.Single(hits).Summary);
 
         await index.DeleteAsync("WEB01", "linux", CancellationToken.None);
-        hits = await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, CancellationToken.None);
-        Assert.Equal("windows summary", Assert.Single(hits).Summary);
+        hits = await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, includeLinux: true, CancellationToken.None);
+        Assert.Equal(["lnx01", "web01"], hits.Select(h => h.Server).Order());
     }
 }

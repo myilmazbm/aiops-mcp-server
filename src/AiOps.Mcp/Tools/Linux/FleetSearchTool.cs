@@ -56,7 +56,7 @@ public static class FleetSearchTool
             {
                 literal = words.Searchable
                     ? await LiteralSearch.RunAsync(storedInventory, words, linuxServers, options.Value.Servers, DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false)
-                    : new LiteralResult([], 0, [], [], []);
+                    : new LiteralResult([], 0, [], [], [], []);
                 AddLiteralNotes(notes, words, literal);
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -86,7 +86,7 @@ public static class FleetSearchTool
         {
             try
             {
-                var hits = await SearchInventoryTool.SimilarAsync(embeddingClient, vectorIndex, query, cancellationToken).ConfigureAwait(false);
+                var hits = await SearchInventoryTool.SimilarAsync(embeddingClient, vectorIndex, query, includeLinux: true, cancellationToken).ConfigureAwait(false);
                 // Until the next run the index still has servers that left the configuration.
                 similar = hits.Where(h => h.Platform != InventoryPlatform.Linux || linuxServers.Contains(h.Server, StringComparer.OrdinalIgnoreCase))
                     .Select(h => SearchInventoryTool.ToHit(h) with { Platform = h.Platform ?? InventoryPlatform.Windows })
@@ -120,7 +120,7 @@ public static class FleetSearchTool
         if (!words.Quoted && literal.Total == 0)
         {
             // The gaps below would say nothing about servers that are only similar.
-            notes.Add("Nothing contains all words of the query, so these servers are only similar. To find every server that has something, put its name in double quotes.");
+            notes.Add("Servers without matches are only similar to the query. To find every server that has something, put its name in double quotes.");
             return;
         }
 
@@ -128,6 +128,8 @@ public static class FleetSearchTool
             notes.Add($"{words.Ignored} of the quoted texts were not searched. A search takes 10 texts of at most 10 words, and a single letter is not enough.");
         if (literal.Total > literal.Hits.Count)
             notes.Add($"{literal.Total} servers match, {literal.Hits.Count} are listed. Add a version to narrow it.");
+        if (literal is { Total: > 0, PerText.Count: > 1 })
+            notes.Add($"Servers per quoted text: {string.Join(", ", literal.PerText.Select(t => $"\"{TextUtil.Truncate(t.Text, MaxNameLength)}\" {t.Servers}"))}.");
         if (literal.Total == 0 && words.Searchable)
             notes.Add("No stored package, service or port matches the quoted words.");
         AddNames("No stored inventory yet", literal.Missing);

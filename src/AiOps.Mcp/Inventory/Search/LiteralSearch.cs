@@ -1,19 +1,24 @@
 using System.Globalization;
+using System.Numerics;
 using System.Text.Json;
 using AiOps.Contracts;
 
 namespace AiOps.Mcp.Inventory.Search;
 
 /// <param name="CollectedAt">The oldest of the sections that match.</param>
-/// <param name="Matches">For people and the LLM to read: "software openssl-libs 1:1.1.1k-12.el8_9".</param>
+/// <param name="Matches">For people and the LLM to read: "software openssl-libs 1.1.1k-12.el8_9".</param>
 internal sealed record LiteralHit(string Platform, string Server, DateTimeOffset CollectedAt, IReadOnlyList<string> Matches);
 
 /// <param name="Total">All servers that match, also beyond <see cref="LiteralSearch.MaxServers"/>.</param>
+/// <param name="PerText">The same number for each text of the query, because one can hide another.</param>
 /// <param name="Missing">Configured servers without a stored snapshot.</param>
-/// <param name="Incomplete">Servers whose searched sections are not all there, with the reason.</param>
+/// <param name="Incomplete">
+/// Servers whose searched sections are not all there. The reason is left out, because it can be
+/// text of that server, which must not speak in an answer about all of them.
+/// </param>
 /// <param name="Stale">Servers that the last runs did not refresh, with the date.</param>
 internal sealed record LiteralResult(
-    IReadOnlyList<LiteralHit> Hits, int Total,
+    IReadOnlyList<LiteralHit> Hits, int Total, IReadOnlyList<(string Text, int Servers)> PerText,
     IReadOnlyList<string> Missing, IReadOnlyList<string> Incomplete, IReadOnlyList<string> Stale);
 
 /// <summary>
@@ -53,10 +58,9 @@ internal static class LiteralSearch
 
             try
             {
-                var phrases = new HashSet<int>();
                 var gaps = new List<string>();
-                if (Search(row, query, phrases, gaps) is { } found)
-                    hits.Add((phrases.Count, new LiteralHit(row.Platform, server, found.CollectedAt, found.Matches)));
+                if (Search(row, query, gaps) is { } found)
+                    hits.Add((found.Phrases, new LiteralHit(row.Platform, server, found.CollectedAt, found.Matches)));
                 if (gaps.Count > 0)
                     incomplete.Add($"{server} ({string.Join("; ", gaps)})");
             }
@@ -66,10 +70,11 @@ internal static class LiteralSearch
             }
         }
 
+        hits = hits.OrderByDescending(h => BitOperations.PopCount((uint)h.Phrases)).ThenBy(h => h.Hit.Server, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(h => h.Hit.Platform, StringComparer.Ordinal).ToList();
         return new LiteralResult(
-            hits.OrderByDescending(h => h.Phrases).ThenBy(h => h.Hit.Server, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(h => h.Hit.Platform, StringComparer.Ordinal).Take(MaxServers).Select(h => h.Hit).ToList(),
-            hits.Count,
+            Cut(hits, h => h.Phrases, MaxServers).ConvertAll(h => h.Hit), hits.Count,
+            query.Texts.Select((text, i) => (text, hits.Count(h => (h.Phrases & (1 << i)) != 0))).ToList(),
             Sorted(expected.Values.SelectMany(e => e.Values)), Sorted(incomplete), Sorted(stale));
 
         static Dictionary<string, string> BySpelling(IEnumerable<string> servers)
@@ -77,13 +82,15 @@ internal static class LiteralSearch
         static List<string> Sorted(IEnumerable<string> names) => names.Order(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    private static (DateTimeOffset CollectedAt, List<string> Matches)? Search(
-        StoredServer row, LiteralQuery query, HashSet<int> phrases, List<string> gaps)
+    private static (int Phrases, DateTimeOffset CollectedAt, List<string> Matches)? Search(
+        StoredServer row, LiteralQuery query, List<string> gaps)
     {
         var linux = row.Platform == InventoryPlatform.Linux;
         var notes = SqlLinuxInventoryRepository.ReadNotes(row.Notes);
         var collectedAt = row.CollectedAt;
-        var matches = new List<string>();
+        var phrases = 0;
+        var section = 1 << LiteralQuery.MaxPhrases;
+        var matches = new List<(int Groups, string Text)>();
 
         if (linux)
         {
@@ -103,33 +110,61 @@ internal static class LiteralSearch
 
         if (matches.Count == 0)
             return null;
-        if (matches.Count > MaxMatches)
-            matches = [.. matches.Take(MaxMatches), $"and {matches.Count - MaxMatches} more"];
-        return (collectedAt, matches);
+        var shown = Cut(matches, m => m.Groups, MaxMatches).ConvertAll(m => m.Text);
+        if (matches.Count > shown.Count)
+            shown.Add($"and {matches.Count - shown.Count} more");
+        return (phrases, collectedAt, shown);
 
         // The text is made for matches only: a fleet has more than a million rows.
         void Section<T>(string name, string? json, Func<T, (string Name, string? Version)> words, Func<T, string> text)
         {
             var rows = json is null ? null : JsonSerializer.Deserialize<List<T>>(json, JsonSerializerOptions.Web);
             var note = notes.GetValueOrDefault(name);
-            if (note is not null)
-                gaps.Add($"{name}: {note.Problem}{(note.KeptFrom is { } from ? $"; rows of {Date(from)}" : "")}");
-            else if (rows is null)
-                gaps.Add($"{name}: not collected");
+            if (rows is null)
+                gaps.Add($"{name}: missing");
+            else if (note is not null)
+                gaps.Add($"{name}: {(note.KeptFrom is { } from ? $"rows of {Date(from)}" : "perhaps not all rows")}");
             // The sweep for Windows cuts there and keeps no trace of it.
             else if (!linux && rows.Count >= InventoryCollector.MaxRowsPerSection)
                 gaps.Add($"{name}: only the first {InventoryCollector.MaxRowsPerSection} rows are stored");
 
             var kind = name == "software" ? name : name[..^1];
             var found = (rows ?? []).Select(r => (Row: r, Words: words(r)))
-                .Where(r => query.Fits(r.Words.Name, r.Words.Version, phrases))
-                .Select(r => (r.Words.Name, Text: TextUtil.Truncate($"{kind} {text(r.Row)}", MaxMatchLength)))
-                .OrderBy(r => r.Name.Length).ThenBy(r => r.Name, StringComparer.Ordinal).ThenBy(r => r.Text, StringComparer.Ordinal)
-                .Select(r => r.Text).ToList();
-            matches.AddRange(found);
+                .Select(r => (r.Row, r.Words.Name, Phrases: query.Fits(r.Words.Name, r.Words.Version))).Where(r => r.Phrases != 0)
+                .Select(r => (r.Name, r.Phrases, Text: TextUtil.Truncate($"{kind} {text(r.Row)}", MaxMatchLength)))
+                .OrderBy(r => r.Name.Length).ThenBy(r => r.Name, StringComparer.Ordinal).ThenBy(r => r.Text, StringComparer.Ordinal).ToList();
+            matches.AddRange(found.Select(r => (r.Phrases | section, r.Text)));
+            phrases = found.Aggregate(phrases, (all, r) => all | r.Phrases);
+            section <<= 1;
             if (found.Count > 0 && note?.KeptFrom < collectedAt)
                 collectedAt = note.KeptFrom.Value;
         }
+    }
+
+    /// <summary>
+    /// Cuts a list so that a large group does not hide a small one: nginx has a dozen packages
+    /// and one port. The groups take turns; the order of the list stays.
+    /// </summary>
+    /// <param name="groups">A bit for each group of the item: the texts it fits, and its section.</param>
+    private static List<T> Cut<T>(List<T> items, Func<T, int> groups, int max)
+    {
+        if (items.Count <= max)
+            return items;
+
+        var all = items.Aggregate(0, (bits, item) => bits | groups(item));
+        var picked = new SortedSet<int>();
+        for (var share = 1; picked.Count < max; share++)
+        {
+            for (var group = 1; group <= all && picked.Count < max; group <<= 1)
+            {
+                bool InGroup(int index) => (groups(items[index]) & group) != 0;
+                if (picked.Count(InGroup) < share
+                    && Enumerable.Range(0, items.Count).FirstOrDefault(i => !picked.Contains(i) && InGroup(i), -1) is >= 0 and var next)
+                    picked.Add(next);
+            }
+        }
+
+        return picked.Select(i => items[i]).ToList();
     }
 
     private static string Port(int port, string protocol, string? owner) => $"port {port}/{protocol} {owner}";

@@ -115,6 +115,36 @@ public class LiteralSearchTests
             FakeStoredInventory.Linux("a", "nginx 1", "nginx-core 1"), FakeStoredInventory.Linux("b", "bash 1"), FakeStoredInventory.Linux("c", "nginx 1", "php 8"));
 
         Assert.Equal(["c", "a"], result.Hits.Select(h => h.Server));
+        Assert.Equal([("nginx", 2), ("php", 1)], result.PerText);
+    }
+
+    [Fact]
+    public async Task A_text_with_many_matches_hides_neither_another_text_nor_a_service_or_port()
+    {
+        var row = FakeStoredInventory.Linux("a", [.. Enumerable.Range(1, 7).Select(i => $"nginx-mod-{i} 1"), "nginx 1", "apache-commons-log4j-extras 1"]) with
+        {
+            Services = LinuxJson(new LinuxService { Name = "nginx.service" }),
+            Ports = LinuxJson(new LinuxPort { Protocol = "tcp", Port = 8443, Address = "0.0.0.0", Unit = "nginx.service" }),
+        };
+
+        async Task<IReadOnlyList<string>> Matches(string query) => (await Run(query, ["a"], [], row)).Hits.Single().Matches;
+        const string port = "port 8443/tcp on 0.0.0.0 (nginx.service)";
+
+        Assert.Equal(["software nginx 1", "software nginx-mod-1 1", "software nginx-mod-2 1", "service nginx.service", port, "and 5 more"], await Matches("nginx"));
+        Assert.Equal(["software nginx 1", "software nginx-mod-1 1", "software apache-commons-log4j-extras 1", "service nginx.service", port, "and 6 more"],
+            await Matches("\"nginx\" \"port 8443\" \"log4j\""));
+    }
+
+    [Fact]
+    public async Task A_text_that_fits_many_servers_does_not_hide_the_servers_of_another()
+    {
+        var names = Enumerable.Range(0, 60).Select(i => $"lnx{i:00}").ToArray();
+
+        var result = await Run("\"nginx\" \"log4j\" \"php\"", [.. names, "zeta"], [],
+            [.. names.Select(n => FakeStoredInventory.Linux(n, "nginx 1")), FakeStoredInventory.Linux("zeta", "log4j 2")]);
+
+        Assert.Equal([.. names[..49], "zeta"], result.Hits.Select(h => h.Server));
+        Assert.Equal([("nginx", 60), ("log4j", 1), ("php", 0)], result.PerText);
     }
 
     [Fact]
@@ -134,7 +164,7 @@ public class LiteralSearchTests
         var software = await Run("nginx", ["lnx05"], [], row);
         Assert.Equal(kept, software.Hits.Single().CollectedAt);
         // Disks are not searched, so what is missing there is not a gap.
-        Assert.Equal(["lnx05 (software: rpm did not finish within 15 s; rows of 2026-12-19)"], software.Incomplete);
+        Assert.Equal(["lnx05 (software: rows of 2026-12-19)"], software.Incomplete);
         Assert.Equal(row.CollectedAt, (await Run("chronyd", ["lnx05"], [], row)).Hits.Single().CollectedAt);
     }
 
@@ -142,16 +172,17 @@ public class LiteralSearchTests
     public async Task Everything_that_makes_no_hit_doubtful_is_named()
     {
         var full = FakeStoredInventory.Windows("full", [.. Enumerable.Range(0, 500).Select(i => new SoftwareDto { Name = $"app{i}" })]);
+        var old = Now.AddHours(-49);
         var result = await Run("nginx", ["never", "broken", "partly", "old", "good"], ["full"],
             FakeStoredInventory.Linux("broken", "nginx 1") with { Ports = "[{" },
             FakeStoredInventory.Linux("partly", "nginx 1") with { Services = null },
-            FakeStoredInventory.Linux("old", "nginx 1") with { CollectedAt = new DateTimeOffset(2025, 12, 1, 2, 0, 0, TimeSpan.Zero) },
+            FakeStoredInventory.Linux("old", "nginx 1") with { CollectedAt = old },
             FakeStoredInventory.Linux("good", "nginx 1") with { CollectedAt = Now.AddHours(-47) },
             full);
 
         Assert.Equal(["never"], result.Missing);
-        Assert.Equal(["broken (unreadable)", "full (software: only the first 500 rows are stored)", "partly (services: not collected)"], result.Incomplete);
-        Assert.Equal(["old (2025-12-01)"], result.Stale);
+        Assert.Equal(["broken (unreadable)", "full (software: only the first 500 rows are stored)", "partly (services: missing)"], result.Incomplete);
+        Assert.Equal([$"old ({old:yyyy-MM-dd})"], result.Stale);
         Assert.Equal(["good", "old", "partly"], result.Hits.Select(h => h.Server));
     }
 }

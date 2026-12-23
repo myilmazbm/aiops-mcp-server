@@ -29,7 +29,7 @@ public class SearchInventoryToolTests
         var vector = new[] { 0.5f, 0.5f };
         _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>())
             .Returns([vector]);
-        _index.SearchAsync(vector, SearchInventoryTool.ResultLimit, Arg.Any<CancellationToken>())
+        _index.SearchAsync(vector, SearchInventoryTool.ResultLimit, Arg.Any<bool>(), Arg.Any<CancellationToken>())
             .Returns([
                 new VectorHit("SQL01", 0.92f, "server: SQL01", new DateTimeOffset(2026, 7, 6, 2, 0, 0, TimeSpan.Zero)),
                 new VectorHit("SQL02", 0.87f, "server: SQL02", null),
@@ -51,7 +51,7 @@ public class SearchInventoryToolTests
     {
         _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>())
             .Returns([new[] { 1f }]);
-        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
             .Returns([new VectorHit("SRV1", 0.5f, new string('s', 5000), null)]);
 
         var result = await Call("anything");
@@ -73,15 +73,16 @@ public class SearchInventoryToolTests
 
         Assert.Contains("EmbeddingEndpoint", ex.Message);
         await _embedder.DidNotReceiveWithAnyArgs().EmbedAsync(default!, default);
-        await _index.DidNotReceiveWithAnyArgs().SearchAsync(default!, default, default);
+        await _index.DidNotReceiveWithAnyArgs().SearchAsync(default!, default, default, default);
     }
 
     [Fact]
     public async Task Without_linux_servers_the_answer_is_what_it_was()
     {
         _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>()).Returns([new[] { 1f }]);
-        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
-            .Returns([new VectorHit("lnx01", 0.9f, "left over", null, "linux"), new VectorHit("SRV1", 0.5f, "server: SRV1", null)]);
+        // Points of former Linux servers would take places among the ten if they were left out here.
+        _index.SearchAsync(Arg.Any<float[]>(), SearchInventoryTool.ResultLimit, includeLinux: false, Arg.Any<CancellationToken>())
+            .Returns([new VectorHit("SRV1", 0.5f, "server: SRV1", null)]);
 
         var json = System.Text.Json.JsonSerializer.Serialize(await Call("anything"), McpJsonUtilities.DefaultOptions);
 

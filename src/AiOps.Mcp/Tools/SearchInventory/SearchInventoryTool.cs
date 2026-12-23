@@ -33,7 +33,7 @@ public static class SearchInventoryTool
                 "search_inventory is not configured: set Inventory:EmbeddingEndpoint and Inventory:QdrantEndpoint.");
 
         var stopwatch = Stopwatch.StartNew();
-        var hits = await SimilarAsync(embeddingClient, vectorIndex, query, cancellationToken).ConfigureAwait(false);
+        var hits = await SimilarAsync(embeddingClient, vectorIndex, query, includeLinux: false, cancellationToken).ConfigureAwait(false);
 
         loggerFactory.CreateLogger("AiOps.Mcp.Tools.search_inventory").LogInformation(
             "search_inventory queryLength={QueryLength} hits={HitCount} took {ElapsedMs} ms",
@@ -41,17 +41,16 @@ public static class SearchInventoryTool
 
         return new SearchInventoryResult
         {
-            // Points with a platform are left from a time when Linux servers were configured.
-            Results = hits.Where(h => h.Platform is null).Select(ToHit).ToList(),
+            Results = hits.Select(ToHit).ToList(),
         };
     }
 
     /// <summary>The servers whose summaries are closest to the query.</summary>
     internal static async Task<IReadOnlyList<VectorHit>> SimilarAsync(
-        IEmbeddingClient embeddingClient, IVectorIndex vectorIndex, string query, CancellationToken cancellationToken)
+        IEmbeddingClient embeddingClient, IVectorIndex vectorIndex, string query, bool includeLinux, CancellationToken cancellationToken)
     {
         var vectors = await embeddingClient.EmbedAsync([query.Trim()], cancellationToken).ConfigureAwait(false);
-        return await vectorIndex.SearchAsync(vectors[0], ResultLimit, cancellationToken).ConfigureAwait(false);
+        return await vectorIndex.SearchAsync(vectors[0], ResultLimit, includeLinux, cancellationToken).ConfigureAwait(false);
     }
 
     internal static InventorySearchHit ToHit(VectorHit hit) => new()

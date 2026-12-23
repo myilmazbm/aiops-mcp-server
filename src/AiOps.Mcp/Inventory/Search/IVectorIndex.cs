@@ -21,7 +21,12 @@ public interface IVectorIndex
     /// <param name="platform">Null for a Windows server.</param>
     Task UpsertAsync(string server, string? platform, float[] vector, string summary, DateTimeOffset collectedAt, CancellationToken cancellationToken);
     Task DeleteAsync(string server, string? platform, CancellationToken cancellationToken);
-    Task<IReadOnlyList<VectorHit>> SearchAsync(float[] vector, int limit, CancellationToken cancellationToken);
+
+    /// <param name="includeLinux">
+    /// False when no Linux servers are configured. Points left from a time when there were some
+    /// must not count toward the limit, because no sweep removes them any more.
+    /// </param>
+    Task<IReadOnlyList<VectorHit>> SearchAsync(float[] vector, int limit, bool includeLinux, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -80,10 +85,12 @@ public sealed class QdrantVectorIndex(IOptions<InventoryOptions> options, ILogge
         }
     }
 
-    public async Task<IReadOnlyList<VectorHit>> SearchAsync(float[] vector, int limit, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<VectorHit>> SearchAsync(float[] vector, int limit, bool includeLinux, CancellationToken cancellationToken)
     {
+        // Only the points of Linux servers have the field.
+        var filter = includeLinux ? null : new Filter { Must = { Conditions.IsEmpty("platform") } };
         var hits = await _client.Value.SearchAsync(
-            _options.QdrantCollection, vector, limit: (ulong)limit, cancellationToken: cancellationToken)
+            _options.QdrantCollection, vector, filter, limit: (ulong)limit, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
         return hits.Select(hit =>
