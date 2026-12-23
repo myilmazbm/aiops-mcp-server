@@ -6,7 +6,7 @@ using AiOps.Contracts;
 namespace AiOps.Mcp.Alerts;
 
 /// <summary>
-/// Maps the loosely-shaped JSON that SCOM command channels emit onto <see cref="ScomAlert"/>.
+/// Maps the loosely-shaped JSON that SCOM command channels emit onto <see cref="MonitoringAlert"/>.
 /// Field names vary between channel scripts, so common aliases are accepted; anything
 /// unrecognized is ignored. Every free-text field is sanitized and capped at ingestion —
 /// the webhook is unauthenticated, so no field may reach logs/forwarder unbounded or with
@@ -22,12 +22,9 @@ public static class ScomAlertNormalizer
     public const int MaxSeverityLength = 64;
 
     /// <summary>
-    /// Explicit formats tried in order. The fleet is Turkish-locale, so a channel script's
-    /// short date is 'dd.MM.yyyy'; InvariantCulture parsing would read that as MM.dd and
-    /// silently shift the alert time by months. ISO 8601 is tried first for well-behaved
-    /// channels; the round-trip DateTimeOffset.TryParse fallback catches offset-bearing forms.
+    /// Tried first, for well-behaved channels: ISO 8601 forms, offset-bearing or, when
+    /// offset-less, treated as UTC.
     /// </summary>
-    /// <summary>ISO 8601 forms: offset-bearing or, when offset-less, treated as UTC.</summary>
     private static readonly string[] IsoFormats =
     [
         "yyyy-MM-ddTHH:mm:ss.FFFFFFFK",
@@ -37,9 +34,10 @@ public static class ScomAlertNormalizer
     ];
 
     /// <summary>
-    /// Locale short-date forms a channel script emits from a server's local clock. These are
-    /// interpreted as LOCAL time of this host (same fleet, same time zone), not UTC —
-    /// assuming UTC would shift every alert by the zone offset.
+    /// Locale short-date forms a channel script emits from a server's local clock. The
+    /// fleet is Turkish-locale, so a short date is dd.MM.yyyy; InvariantCulture would read it as
+    /// MM.dd and silently shift the alert by months. These are LOCAL time of this host (same
+    /// fleet, same time zone), not UTC: assuming UTC would shift every alert by the zone offset.
     /// </summary>
     private static readonly string[] LocalFormats =
     [
@@ -60,7 +58,7 @@ public static class ScomAlertNormalizer
     private static readonly string[] TimeAliases = ["timeRaised", "timeAdded", "createdOn"];
 
     /// <summary>Returns null (with a reason) when the payload has no usable alert name.</summary>
-    public static (ScomAlert? Alert, string? Error) Normalize(JsonElement payload, DateTimeOffset receivedAt)
+    public static (MonitoringAlert? Alert, string? Error) Normalize(JsonElement payload, DateTimeOffset receivedAt)
     {
         if (payload.ValueKind != JsonValueKind.Object)
             return (null, "Payload must be a JSON object.");
@@ -69,7 +67,7 @@ public static class ScomAlertNormalizer
         if (name is null)
             return (null, "Alert has no name (expected one of: alertName, name, title).");
 
-        var alert = new ScomAlert
+        var alert = new MonitoringAlert
         {
             AlertId = Clean(GetString(payload, IdAliases), MaxIdLength) ?? Guid.NewGuid().ToString(),
             Name = name,

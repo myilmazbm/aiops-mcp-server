@@ -24,11 +24,11 @@ public class AlertForwarderServiceTests
         }
     }
 
-    private static ScomAlert Alert(string id = "a1") => new()
+    private static MonitoringAlert Alert(string id = "a1") => new()
     {
         AlertId = id,
         Name = "Disk full",
-        Severity = "Critical",
+        Severity = "Error",
         ReceivedAt = DateTimeOffset.UtcNow,
     };
 
@@ -74,7 +74,22 @@ public class AlertForwarderServiceTests
         var body = Assert.Single(handler.Bodies);
         using var json = JsonDocument.Parse(body);
         Assert.Equal("a1", json.RootElement.GetProperty("alertId").GetString());
-        Assert.Equal("Critical", json.RootElement.GetProperty("severity").GetString());
+        Assert.Equal("Error", json.RootElement.GetProperty("severity").GetString());
+    }
+
+    [Fact]
+    public async Task A_zabbix_alert_names_its_source_and_nothing_it_does_not_have()
+    {
+        var handler = new SequenceHandler(HttpStatusCode.OK);
+        var (service, _) = CreateService(handler);
+
+        await service.TryForwardAsync(Alert() with { Source = "zabbix" }, CancellationToken.None);
+
+        using var json = JsonDocument.Parse(Assert.Single(handler.Bodies));
+        Assert.Equal(
+            ["alertId", "name", "description", "severity", "priority", "server", "timeRaised", "receivedAt", "source"],
+            json.RootElement.EnumerateObject().Select(p => p.Name));
+        Assert.Equal("zabbix", json.RootElement.GetProperty("source").GetString());
     }
 
     [Fact]
@@ -99,6 +114,27 @@ public class AlertForwarderServiceTests
 
         Assert.False(forwarded);
         Assert.Equal(3, handler.Bodies.Count);
+    }
+
+    [Fact]
+    public async Task An_alert_that_could_not_be_delivered_gets_a_second_chance()
+    {
+        // The orchestrator is down for the first alert only; the second one shows that it was dealt with.
+        var handler = new SequenceHandler(
+            HttpStatusCode.InternalServerError, HttpStatusCode.InternalServerError, HttpStatusCode.InternalServerError,
+            HttpStatusCode.OK);
+        var (service, queue) = CreateService(handler);
+        queue.Enqueue(Alert("lost") with { Source = "grafana" });
+        queue.Enqueue(Alert("delivered") with { Source = "grafana" });
+
+        await service.StartAsync(CancellationToken.None);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (handler.Bodies.Count < 4 && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+        await service.StopAsync(CancellationToken.None);
+
+        Assert.True(queue.Enqueue(Alert("lost") with { Source = "grafana" }));
+        Assert.False(queue.Enqueue(Alert("delivered") with { Source = "grafana" }));
     }
 
     [Fact]

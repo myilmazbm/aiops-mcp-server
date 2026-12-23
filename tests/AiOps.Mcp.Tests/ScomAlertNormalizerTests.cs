@@ -7,7 +7,7 @@ public class ScomAlertNormalizerTests
 {
     private static readonly DateTimeOffset Received = new(2026, 7, 6, 12, 0, 0, TimeSpan.Zero);
 
-    private static (AiOps.Contracts.ScomAlert? Alert, string? Error) Normalize(string json)
+    private static (AiOps.Contracts.MonitoringAlert? Alert, string? Error) Normalize(string json)
     {
         using var document = JsonDocument.Parse(json);
         return ScomAlertNormalizer.Normalize(document.RootElement.Clone(), Received);

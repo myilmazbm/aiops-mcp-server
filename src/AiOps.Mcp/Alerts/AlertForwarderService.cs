@@ -16,7 +16,7 @@ public sealed class AlertForwarderService(
     IOptions<AlertsOptions> options,
     ILogger<AlertForwarderService> logger) : BackgroundService
 {
-    public const string HttpClientName = "scom-alert-forwarder";
+    public const string HttpClientName = "alert-forwarder";
 
     private readonly AlertsOptions _options = options.Value;
 
@@ -35,12 +35,15 @@ public sealed class AlertForwarderService(
         {
             var forwarded = await TryForwardAsync(alert, stoppingToken).ConfigureAwait(false);
             if (!forwarded)
+            {
+                queue.Forget(alert);
                 logger.LogError("Alert {AlertId} ({Name}) dropped after {Attempts} forward attempts",
                     alert.AlertId, alert.Name, _options.ForwardAttempts);
+            }
         }
     }
 
-    internal async Task<bool> TryForwardAsync(ScomAlert alert, CancellationToken cancellationToken)
+    internal async Task<bool> TryForwardAsync(MonitoringAlert alert, CancellationToken cancellationToken)
     {
         for (var attempt = 1; attempt <= Math.Max(1, _options.ForwardAttempts); attempt++)
         {
