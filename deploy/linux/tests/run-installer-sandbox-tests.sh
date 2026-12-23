@@ -13,7 +13,7 @@ root=$work/root
 config=$root/etc/ssh/sshd_config
 passed=0 failed=0
 check() { # check NAME COMMAND...
-  if "${@:2}"; then passed=$(( passed + 1 )); else failed=$(( failed + 1 )); printf 'FAIL %s\n     %s\n' "$1" "$output"; fi
+  if "${@:2}"; then passed=$(( passed + 1 )); else failed=$(( failed + 1 )); printf 'FAIL %s\n' "$1"; printf '%s\n' "$output" | sed 's/^/     /'; fi
 }
 contains() { grep -qF -- "$1" "$2"; }
 lacks() { ! contains "$@"; }

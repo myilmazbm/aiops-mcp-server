@@ -31,25 +31,36 @@ jobs:
   # systemctl, which the Windows job cannot provide.
   linux-role:
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash # with pipefail, unlike the default shell
     steps:
       - uses: actions/checkout@v7
 
+      # annotate.awk shows failed checks on the page of the run.
       - name: Role script against real tools
-        run: bash deploy/linux/tests/run-tests.sh
+        run: bash deploy/linux/tests/run-tests.sh | awk -v suite=role -f deploy/linux/tests/annotate.awk
 
       - name: Installer when something goes wrong
-        run: bash deploy/linux/tests/run-installer-sandbox-tests.sh
+        run: bash deploy/linux/tests/run-installer-sandbox-tests.sh | awk -v suite=sandbox -f deploy/linux/tests/annotate.awk
 
       # Creates the account, changes sshd and signs in over it. The runner is thrown away.
       # Its image makes /opt writable for everybody, which the installer rightly refuses.
       - name: Installer against the real sshd
         run: |
           sudo chmod 755 /opt
-          sudo AIOPS_DISPOSABLE_MACHINE=yes bash deploy/linux/tests/run-installer-tests.sh
+          sudo AIOPS_DISPOSABLE_MACHINE=yes bash deploy/linux/tests/run-installer-tests.sh |
+            awk -v suite=installer -f deploy/linux/tests/annotate.awk
 
-      # The oldest supported bash (4.2), and a distribution whose awk is mawk.
+      # The oldest supported bash (4.2), and a distribution whose awk is mawk. Also after a
+      # failed step, so that one run shows everything there is to fix.
       - name: Role script on other distributions
+        if: ${{ !cancelled() }}
         run: |
+          failed=0
           for image in oraclelinux:7 debian:12; do
-            docker run --rm --volume "$PWD:/repo:ro" "$image" bash /repo/deploy/linux/tests/run-tests.sh
+            echo "== $image"
+            docker run --rm --volume "$PWD:/repo:ro" "$image" bash /repo/deploy/linux/tests/run-tests.sh |
+              awk -v suite="$image" -f deploy/linux/tests/annotate.awk || failed=1
           done
+          exit "$failed"

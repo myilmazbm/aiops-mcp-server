@@ -18,7 +18,8 @@ pass() { passed=$(( passed + 1 )); }
 fail() {
   failed=$(( failed + 1 ))
   printf 'FAIL %s\n' "$1"
-  [[ -n ${2-} ]] && printf '     %s\n' "$2"
+  # Every line indented: annotate.awk takes indented lines as details of the failure.
+  [[ -n ${2-} ]] && printf '%s\n' "$2" | sed 's/^/     /'
 }
 equal()   { if [[ $2 == "$3" ]]; then pass; else fail "$1" "expected [$3] got [$2]"; fi; }
 has()     { if [[ $2 == *"$3"* ]]; then pass; else fail "$1" "[$3] is missing in [${2:0:600}]"; fi; }

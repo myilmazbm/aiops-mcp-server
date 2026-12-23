@@ -12,8 +12,17 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d)
 trap 'umount "$work/disk" 2>/dev/null; systemctl reset-failed aiops-probe.service 2>/dev/null; rm -rf "$work"' EXIT
 failed=0
+answer=''
 check() { # check NAME COMMAND...
-  if "${@:2}"; then echo "ok    $1"; else echo "FAIL  $1"; failed=1; fi
+  local output line
+  if output=$("${@:2}" 2>&1); then
+    echo "ok    $1${output:+$'\n'$output}"
+  else
+    failed=1
+    echo "FAIL  $1"
+    while IFS= read -r line; do printf '     %s\n' "$line"; done \
+      <<<"$(printf 'command: %.500s\noutput: %.1000s\nlast answer: %.1000s' "${*:2}" "$output" "$answer")"
+  fi
 }
 
 systemctl start ssh 2>/dev/null || systemctl start sshd || exit 1
@@ -51,14 +60,19 @@ check 'other units keep their description' test "$(grep -c '^ systemd-journald.s
 # $work belongs to root alone, so the account cannot reach this filesystem.
 mkdir "$work/disk"
 if truncate -s 16M "$work/image" && mkfs.ext4 -q "$work/image" && mount -o loop "$work/image" "$work/disk"; then
-  check 'a filesystem out of reach is reported' test "$(ask 'v1 metrics' | grep -c "^!df: .*$work/disk")" = 1
+  answer=$(ask 'v1 metrics')
+  check 'a filesystem out of reach is reported' test "$(grep -c "^!df: .*$work/disk" <<<"$answer")" = 1
 fi
 
 answer=$(ask 'id'); code=$?
 check 'a command is rejected' test "$code" = 64
 check 'a command does not run' test "${answer#*uid=}" = "$answer"
+answer=$(ask ''); code=$?
+check 'a session without a command is rejected' test "$code" = 64
+check 'and by the role' test "${answer#*rejected}" != "$answer"
+# The client insists on a terminal and gives up when it is refused, before the role can answer.
 answer=$(ask '' -tt)
-check 'a terminal session is rejected' test "${answer#*rejected}" != "$answer"
+check 'no terminal' test "$(grep -c 'PTY allocation request failed' <<<"$answer")" = 1
 check 'no port forwarding' test "$("${client[@]}" -W 127.0.0.1:22 aiops-reader@127.0.0.1 </dev/null 2>/dev/null | head -c 4)" = ''
 check 'no sftp' test "$(ask sftp -s | grep -c rejected)" = 1
 check 'requests are audited' test -n "$(journalctl -t aiops-reader --no-pager -n 1 -o cat)"
