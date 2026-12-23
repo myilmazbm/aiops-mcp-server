@@ -1,0 +1,57 @@
+zabbix_export:
+  version: '6.0'
+  date: '2026-12-23T00:00:00Z'
+  media_types:
+    - name: AIOps
+      type: WEBHOOK
+      parameters:
+        - name: event_id
+          value: '{EVENT.ID}'
+        - name: event_name
+          value: '{EVENT.NAME}'
+        - name: event_nseverity
+          value: '{EVENT.NSEVERITY}'
+        - name: event_source
+          value: '{EVENT.SOURCE}'
+        - name: event_timestamp
+          value: '{EVENT.TIMESTAMP}'
+        - name: event_update_status
+          value: '{EVENT.UPDATE.STATUS}'
+        - name: event_value
+          value: '{EVENT.VALUE}'
+        - name: host
+          value: '{HOST.HOST}'
+        - name: trigger_description
+          value: '{TRIGGER.DESCRIPTION}'
+        - name: url
+          value: '{ALERT.SENDTO}'
+      script: |
+        var params = JSON.parse(value),
+            url = params.url,
+            request = new HttpRequest(),
+            response;
+
+        if (!/^https?:\/\//.test(url)) {
+            throw 'The "Send to" field of the user media must hold the address of the webhook.';
+        }
+        delete params.url;
+
+        request.addHeader('Content-Type: application/json');
+        response = request.post(url, JSON.stringify(params));
+
+        // Zabbix does not treat an HTTP error as a failure; the exception makes it try again.
+        if (request.getStatus() < 200 || request.getStatus() > 299) {
+            throw 'The AIOps server answered with HTTP status ' + request.getStatus() + ': ' + response;
+        }
+
+        return 'OK';
+      description: |
+        Sends new problems to the AIOps MCP server, which passes them to the orchestrator.
+
+        "Send to" of the user media: http://<mcp-host>:5100/webhooks/zabbix
+        Setup: deploy/README.md, section 12.
+      message_templates:
+        - event_source: TRIGGERS
+          operation_mode: PROBLEM
+          subject: '{EVENT.NAME}'
+          message: '{EVENT.NAME}'

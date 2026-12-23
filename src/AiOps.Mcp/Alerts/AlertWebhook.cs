@@ -2,12 +2,34 @@ using System.Text;
 using System.Text.Json;
 using AiOps.Contracts;
 using AiOps.Mcp.Http;
+using AiOps.Mcp.Tools.Zabbix;
+using Microsoft.Extensions.Options;
 
 namespace AiOps.Mcp.Alerts;
 
 /// <summary>What the alert webhooks have in common: who may post, how much, and that every refusal is logged.</summary>
 internal static class AlertWebhook
 {
+    /// <summary>
+    /// Maps the endpoint of SCOM, and those of other sources only when their tools are offered:
+    /// an LLM that gets a Zabbix alert without the Zabbix tools could not go on, and an endpoint
+    /// without authentication should not exist unused. Returns the mapped paths.
+    /// </summary>
+    public static IReadOnlyList<string> MapAlertWebhooks(this IEndpointRouteBuilder app)
+    {
+        var paths = new List<string>();
+        Map("/webhooks/scom", ScomWebhookHandler.HandleAsync);
+        if (app.ServiceProvider.GetRequiredService<IOptions<ZabbixOptions>>().Value.Configured)
+            Map("/webhooks/zabbix", ZabbixWebhookHandler.HandleAsync);
+        return paths;
+
+        void Map(string path, Delegate handler)
+        {
+            app.MapPost(path, handler);
+            paths.Add(path);
+        }
+    }
+
     /// <summary>
     /// Runs <paramref name="accept"/> on the parsed body. Its error text goes to the sender and to
     /// the log, so it must never quote the body.

@@ -1,4 +1,5 @@
 using AiOps.Mcp;
+using AiOps.Mcp.Alerts;
 using AiOps.Mcp.Inventory;
 using AiOps.Mcp.Inventory.Search;
 using AiOps.Mcp.Remoting;
@@ -45,7 +46,7 @@ try
             .WithHttpTransport()
             .WithConfiguredTools(builder.Configuration);
 
-        // SCOM webhook (HTTP mode only): accept → normalize → queue → forward.
+        // Alert webhooks (HTTP mode only): accept → normalize → queue → forward.
         builder.Services.Configure<AiOps.Mcp.Alerts.AlertsOptions>(
             builder.Configuration.GetSection(AiOps.Mcp.Alerts.AlertsOptions.SectionName));
         builder.Services.AddSingleton<AiOps.Mcp.Alerts.AlertQueue>();
@@ -60,8 +61,8 @@ try
 
         // Source check for the MCP endpoint. Every tool runs against the fleet under the
         // service identity, so reaching this port is equivalent to read access on ~500
-        // servers; the endpoint itself carries no authentication. The SCOM webhook is
-        // excluded because it has its own, different allow-list (management servers, not
+        // servers; the endpoint itself carries no authentication. The alert webhooks
+        // are excluded because they have their own, different allow-list (monitoring servers, not
         // LLM client hosts).
         var mcpOptions = app.Services
             .GetRequiredService<Microsoft.Extensions.Options.IOptions<AiOps.Mcp.Http.McpEndpointOptions>>().Value;
@@ -82,7 +83,7 @@ try
         });
 
         app.MapMcp();
-        app.MapPost("/webhooks/scom", AiOps.Mcp.Alerts.ScomWebhookHandler.HandleAsync);
+        var webhooks = app.MapAlertWebhooks();
 
         if (mcpOptions.AllowedClientIps.Length == 0)
             app.Logger.LogWarning(
@@ -95,8 +96,9 @@ try
         var alerts = app.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<AiOps.Mcp.Alerts.AlertsOptions>>().Value;
         if (alerts.AllowedSourceIps.Length == 0)
             app.Logger.LogWarning(
-                "SCOM webhook /webhooks/scom accepts alerts from ANY source: Alerts:AllowedSourceIps is empty. " +
-                "Restrict it to the SCOM management server IPs, or ensure network-level access control is in place.");
+                "The alert webhooks ({Webhooks}) accept alerts from ANY source: Alerts:AllowedSourceIps is empty. " +
+                "Restrict it to the servers that send alerts, or ensure network-level access control is in place.",
+                string.Join(", ", webhooks));
 
         app.Run();
     }

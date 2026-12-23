@@ -1,5 +1,10 @@
 using System.Text;
 using AiOps.Mcp.Alerts;
+using AiOps.Mcp.Tools.Zabbix;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace AiOps.Mcp.Tests;
 
@@ -7,6 +12,12 @@ namespace AiOps.Mcp.Tests;
 public class AlertWebhookTests
 {
     private readonly WebhookTestClient _scom = new(ScomWebhookHandler.HandleAsync);
+
+    private static WebhookTestClient ClientFor(string source) => new(source switch
+    {
+        "zabbix" => ZabbixWebhookHandler.HandleAsync,
+        _ => throw new ArgumentOutOfRangeException(nameof(source)),
+    });
 
     [Fact]
     public async Task A_body_that_is_not_utf8_costs_a_character_and_not_the_alert()
@@ -26,5 +37,37 @@ public class AlertWebhookTests
         Assert.Equal(400, status);
         Assert.Equal("Body is not valid JSON.", answer.GetProperty("error").GetString());
         Assert.Empty(queued);
+    }
+
+    [Theory]
+    [InlineData("zabbix")]
+    public async Task Every_webhook_checks_sender_size_and_syntax(string source)
+    {
+        var client = ClientFor(source);
+        client.Options.AllowedSourceIps = ["192.0.2.10"];
+        client.Options.MaxBodyBytes = 100;
+
+        Assert.Equal(403, (await client.PostAsync("{}", remoteIp: "192.0.2.11")).Status);
+        Assert.Equal(413, (await client.PostAsync(new string(' ', 101))).Status);
+        Assert.Equal(400, (await client.PostAsync("{")).Status);
+    }
+
+    [Theory]
+    [InlineData("/webhooks/scom")]
+    [InlineData("/webhooks/scom,/webhooks/zabbix", "Zabbix:Url")]
+    public void An_endpoint_exists_only_for_a_source_whose_tools_are_offered(string expected, params string[] configured)
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.Configuration.Sources.Clear();
+        builder.Configuration.AddInMemoryCollection(configured.ToDictionary(key => key, string? (_) => "https://monitoring.contoso.local"));
+        builder.Services.AddZabbix(builder.Configuration);
+        builder.Services.AddSingleton<AlertQueue>();
+        using var app = builder.Build();
+
+        var paths = app.MapAlertWebhooks();
+
+        Assert.Equal(expected.Split(','), paths);
+        Assert.Equal(paths, ((IEndpointRouteBuilder)app).DataSources.SelectMany(s => s.Endpoints)
+            .Cast<RouteEndpoint>().Select(e => e.RoutePattern.RawText));
     }
 }
