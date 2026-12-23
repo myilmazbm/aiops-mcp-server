@@ -48,7 +48,9 @@ internal sealed partial class ZabbixTrapper(string server, int port, TimeSpan? r
         var answer = await RequestAsync(new
         {
             request = "sender data",
-            data = values.Select(v => new { host, key, value = v.Value, clock = v.At.ToUnixTimeSeconds(), ns = 0 }),
+            // With the fraction: of two values of an item at the same time the server drops one, and
+            // Zabbix 8.0 is quick enough for a problem that starts and ends within a second.
+            data = values.Select(v => new { host, key, value = v.Value, clock = v.At.ToUnixTimeSeconds(), ns = v.At.UtcTicks % TimeSpan.TicksPerSecond * 100 }),
             clock = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
             ns = 0,
         });

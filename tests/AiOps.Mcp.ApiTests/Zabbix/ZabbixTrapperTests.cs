@@ -8,7 +8,7 @@ namespace AiOps.Mcp.ApiTests.Zabbix;
 public class ZabbixTrapperTests
 {
     private static readonly (DateTimeOffset, string)[] TwoValues =
-        [(DateTimeOffset.FromUnixTimeSeconds(1_700_000_000), "1"), (DateTimeOffset.FromUnixTimeSeconds(1_700_000_060), "2")];
+        [(DateTimeOffset.FromUnixTimeSeconds(1_700_000_000), "1"), (DateTimeOffset.FromUnixTimeMilliseconds(1_700_000_060_250), "2")];
 
     [Fact]
     public void Frame_counts_bytes_not_characters()
@@ -32,8 +32,9 @@ public class ZabbixTrapperTests
         await server.Trapper.DeliverAsync("srv", "key", TwoValues);
 
         Assert.Equal(2, server.Requests.Count);
-        Assert.Equal(server.Requests[0].Split("\"ns\":0}]")[0], server.Requests[1].Split("\"ns\":0}]")[0]);
-        Assert.Contains("""{"host":"srv","key":"key","value":"2","clock":1700000060,"ns":0}""", server.Requests[0]);
+        Assert.Equal(server.Requests[0].Split("}]")[0], server.Requests[1].Split("}]")[0]);
+        Assert.Contains("""{"host":"srv","key":"key","value":"1","clock":1700000000,"ns":0}""", server.Requests[0]);
+        Assert.Contains("""{"host":"srv","key":"key","value":"2","clock":1700000060,"ns":250000000}""", server.Requests[0]);
     }
 
     [Fact]
