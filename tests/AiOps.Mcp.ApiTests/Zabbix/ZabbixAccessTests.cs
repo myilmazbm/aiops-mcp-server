@@ -42,11 +42,12 @@ public class ZabbixAccessTests(ZabbixServer server)
         Assert.Contains("No permissions to call", error);
     }
 
-    /// <summary>Why the client asks for the version without its token.</summary>
+    /// <summary>Why the client asks for the version without its token: only 8.0 and later accept one.</summary>
     [SkippableFact]
     public async Task The_version_is_refused_to_a_request_with_a_token()
     {
         server.Require();
+        Skip.If(server.Version >= new Version(8, 0), "Zabbix accepts a token with this method since 8.0.");
 
         Assert.Contains("must be called without", await RequestAsync("apiinfo.version", Array.Empty<object>()));
     }

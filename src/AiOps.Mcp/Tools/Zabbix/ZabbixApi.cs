@@ -78,7 +78,7 @@ public sealed partial class ZabbixApi(IJsonApiClient client, ISecretReader secre
         var url = zabbix.Url ?? "";
         if (!_versions.TryGetValue(url, out var version))
         {
-            // Must go out without a token: Zabbix refuses this method when it is authenticated.
+            // Must go out without a token: before 8.0 Zabbix refuses this method when it is authenticated.
             var answer = await SendAsync(zabbix, VersionMethod, Array.Empty<object>(), bodyToken: null, authenticate: false, cancellationToken).ConfigureAwait(false);
             if (!answer.Ok)
                 return answer;
