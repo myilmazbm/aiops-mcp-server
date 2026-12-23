@@ -74,7 +74,12 @@ check 'and by the role' test "${answer#*rejected}" != "$answer"
 answer=$(ask '' -tt)
 check 'no terminal' test "$(grep -c 'PTY allocation request failed' <<<"$answer")" = 1
 check 'no port forwarding' test "$("${client[@]}" -W 127.0.0.1:22 aiops-reader@127.0.0.1 </dev/null 2>/dev/null | head -c 4)" = ''
-check 'no sftp' test "$(ask sftp -s | grep -c rejected)" = 1
+# sshd starts the role here too, but drops its stderr when the client asked for a subsystem.
+ask sftp -s >/dev/null; code=$?
+check 'no sftp' test "$code" = 64
+answer=$(sftp "${client[@]:1}" -b - aiops-reader@127.0.0.1 2>&1 <<<"get /etc/os-release $work/copied"); code=$?
+check 'the sftp client fails' test "$code" = 255
+check 'and gets no file' test ! -e "$work/copied"
 check 'requests are audited' test -n "$(journalctl -t aiops-reader --no-pager -n 1 -o cat)"
 bash "$here/install-aiops-reader.sh" --public-key-file "$work/key.pub" --from 192.0.2.10 >/dev/null
 check 'the key is bound to its address' test "$(ask 'v1 metrics' | grep -c 'Permission denied')" = 1
