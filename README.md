@@ -8,10 +8,10 @@ endpoint, every call to a Linux server over SSH to a forced command, and that ro
 target — not the server's code — decides what may run.
 
 ```
-User / SCOM alert → LLM → MCP server (this repo) → JEA over WinRM → Windows fleet
-                                 │               → forced command over SSH → Linux servers
-                                 │               → SCOM, Zabbix API, Grafana API (read-only accounts)
-                                 ↘ SQL Server (inventory snapshot) + Qdrant (fleet search)
+User or alert → LLM → MCP server (this repo) → JEA over WinRM → Windows fleet
+                             │               → forced command over SSH → Linux servers
+                             │               → SCOM, Zabbix API, Grafana API (read-only accounts)
+                             ↘ SQL Server (inventory snapshot) + Qdrant (fleet search)
 ```
 
 ## What it gives the LLM
@@ -30,6 +30,10 @@ User / SCOM alert → LLM → MCP server (this repo) → JEA over WinRM → Wind
 | `get_grafana_alerts`, `search_grafana_dashboards`, `get_grafana_dashboard`, `get_grafana_panel_data` | Grafana 10 or later: current alerts, dashboards, and the data behind a panel, using only the queries stored in it (optional) |
 
 Tools of an integration that is not configured are not offered to the LLM.
+
+It can also take alerts from SCOM, Zabbix and Grafana and pass each new one, in one common shape, to
+the service that starts the LLM (optional, see
+[`deploy/README.md`, section 12](deploy/README.md#12-alerts-to-an-orchestrator-optional)).
 
 ## Design rules
 
@@ -91,14 +95,15 @@ to fix one.
 |---|---|
 | `src/AiOps.Mcp` | MCP host, tools, session pool, inventory collection |
 | `src/AiOps.Contracts` | Tool input/output contracts |
-| `deploy/` | JEA role and session configuration, Linux role, SCCM baseline scripts, installer, SQL |
+| `deploy/` | JEA role and session configuration, Linux role, Zabbix media type, SCCM baseline scripts, installer, SQL |
 | `tests/` | Unit tests and lab integration tests |
 
 ## Security notes
 
 The MCP endpoint itself has no authentication by design, so reaching its port is equivalent
 to read access on every server it can reach. Restrict it at the network layer and set
-`Mcp:AllowedClientIps`. Changing `deploy/jea/*.psrc` changes the security boundary: review
+`Mcp:AllowedClientIps`. The alert webhooks on the same port have a list of their own,
+`Alerts:AllowedSourceIps`. Changing `deploy/jea/*.psrc` changes the security boundary: review
 such changes accordingly, and regenerate the hash in `deploy/sccm/Detect-AIOpsReader.ps1`
 (a unit test fails until you do). The same goes for `deploy/linux/aiops-reader`.
 

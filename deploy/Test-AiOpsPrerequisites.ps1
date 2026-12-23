@@ -64,7 +64,7 @@ param(
     [string]$InstallDir = 'C:\AiOpsMcp',
     [int]$Port = 5100,
     [string[]]$AllowedClientIps = @(),
-    [string[]]$ScomSourceIps = @(),
+    [Alias('ScomSourceIps')] [string[]]$AlertSourceIps = @(),
     [string]$ScomServer = '',
     [string]$EmbeddingEndpoint = '',
     [string]$QdrantEndpoint = '',
@@ -407,7 +407,7 @@ if (@($AllowedClientIps).Count -eq 0) {
 } else {
     Test-IpList -Name 'AllowedClientIps' -Values $AllowedClientIps
 }
-if (@($ScomSourceIps).Count -gt 0) { Test-IpList -Name 'ScomSourceIps' -Values $ScomSourceIps }
+if (@($AlertSourceIps).Count -gt 0) { Test-IpList -Name 'AlertSourceIps' -Values $AlertSourceIps }
 
 # ---- install location, port, package ----------------------------------------------------------
 
