@@ -274,17 +274,56 @@ either rollout option.
 **Do not edit `AIOpsReader.psrc` per environment** — only the principal differs, and it is a
 parameter. Any change to the role's cmdlet or parameter lists is a security decision.
 
-**The baseline compares file content, not just existence.** `Detect-AIOpsReader.ps1` embeds
-the SHA256 of `AIOpsReader.psrc` and reports NonCompliant when the deployed file differs, so
-a changed role capability redeploys. Whenever `AIOpsReader.psrc` changes, in the same commit:
+**The baseline compares content, not just existence.** `Detect-AIOpsReader.ps1` embeds the
+SHA256 of the three files in `deploy/jea` and reports NonCompliant when a server has another
+version of one of them, so a change of any of them redeploys:
+
+| File | What is compared on the server |
+|---|---|
+| `AIOpsReader.psrc` | the deployed copy below `Program Files\WindowsPowerShell\Modules\AIOpsJea` |
+| `AIOpsReader.pssc` | the file WinRM uses for the registered endpoint. One that was registered by hand or edited afterwards is noticed too |
+| `Register-AIOpsReader.ps1` | the stamp `AIOpsReader.registered` in the module folder, which the script leaves as its last step |
+
+Whenever one of them changes, in the same commit:
 
 ```powershell
-(Get-FileHash deploy\jea\AIOpsReader.psrc -Algorithm SHA256).Hash    # -> $expectedPsrcHash in Detect-AIOpsReader.ps1
+Get-FileHash deploy\jea\AIOpsReader.ps*, deploy\jea\Register-AIOpsReader.ps1 | Format-List Path, Hash    # -> $expected...Hash in Detect-AIOpsReader.ps1
 ```
 
-then copy the new `.psrc` to the content source and paste the new discovery script into the
-Configuration Item. A unit test fails the build while the two disagree. Servers set up with
-`Install-JeaEndpoint.ps1` are re-pushed by running it again.
+A unit test fails the build while they disagree. Servers set up with `Install-JeaEndpoint.ps1`
+are re-pushed by running it again; it always registers the files next to it.
+
+**Every redeployment restarts WinRM on the server.** That includes the first one after an update
+from a version whose baseline compared only `AIOpsReader.psrc`: the servers have no stamp yet, so
+each of them becomes NonCompliant once and is registered again. A changed Configuration Item
+reaches every collection its baseline is deployed to, so with SCCM the order matters:
+
+1. Limit the deployment of the baseline to a pilot collection. The other servers keep the endpoint
+   they have.
+2. Copy all three files to the content source.
+3. Paste the new discovery script into the Configuration Item. If this came before the copy, servers
+   would register the old files again, stay NonCompliant and restart WinRM at every evaluation.
+4. When the pilot is still Compliant after its second evaluation, deploy the baseline to the other
+   servers again, in a maintenance window.
+
+**If you sign the scripts**, sign `Register-AIOpsReader.ps1` before anything else: the signature
+changes its hash. Put the hash of the signed file into `$expectedRegisterHash`, then sign the
+discovery script and paste it. With the hash of the unsigned file no server ever becomes Compliant,
+and each restarts WinRM at every evaluation. Leave the `.psrc` and the `.pssc` as they are.
+
+**The principal is not compared**, because the discovery script does not know it. After changing
+`$principal` in the remediation script, wait until the clients have received the new Configuration
+Item, then delete the stamp on the servers. A client that still has the old one would register the
+old principal again and report Compliant. The next evaluation registers the new principal; the
+second command shows which one a server has:
+
+```powershell
+Remove-Item "$env:ProgramFiles\WindowsPowerShell\Modules\AIOpsJea\AIOpsReader.registered"
+```
+
+```powershell
+(Get-PSSessionConfiguration -Name AIOpsReader).RoleDefinitions.Keys
+```
 
 **Staging.** Both rollout options stage the three files in `C:\ProgramData\AIOps\Deploy` and
 run the register script from there with administrative rights. That directory and its parent
@@ -447,8 +486,9 @@ that server in `-Servers`. `WinRM: FAIL` → flow 1 of §6 is not open from the 
 WinRM is not running there. `AIOpsReader: FAIL` → the endpoint is not registered on that
 server (step 4; a domain controller never gets it). Both `PASS` but the service is still
 refused → the endpoint was registered for a different principal: re-run step 4 with the
-exact account the service runs as (`sc.exe qc AiOpsMcp`), or check that the server is listed
-by DNS name, not IP (Kerberos). The server's own view is in
+exact account the service runs as (`sc.exe qc AiOpsMcp`). The SCCM baseline does not notice a
+wrong principal, so there correct `$principal` and delete the stamp (§3). Or check that the
+server is listed by DNS name, not IP (Kerberos). The server's own view is in
 `C:\ProgramData\AIOps\Transcripts` and the Microsoft-Windows-WinRM/Operational event log.
 
 **The service does not start, or the installer ends with "MCP endpoint did not answer".**
@@ -468,9 +508,11 @@ unreachable"* → the share or NTFS ACL does not grant read to the computer acco
 exists and is owned by …"* → `C:\ProgramData\AIOps` or its `Deploy` subfolder was created by
 someone other than SYSTEM/Administrators — inspect it, then remove it or reset its owner as
 the message says. Remediation succeeds but the server is NonCompliant again at the next
-evaluation → the `.psrc` in the content source is not the one whose hash is embedded in the
-discovery script (§3). If scripts are blocked outright, check the PowerShell execution
-policy the configuration item runs under (Client Settings → Computer Agent).
+evaluation → a file in the content source is not the version whose hash is embedded in the
+discovery script: copy all three again, or embed the hash of the signed file if you sign them (§3).
+If scripts are blocked outright, check the PowerShell execution policy the configuration item runs
+under (Client Settings → Computer Agent). Under All Signed, `Register-AIOpsReader.ps1` has to be
+signed as well as the two scripts in the Configuration Item.
 
 **The build stops with `NU190x`.** `NU1901`–`NU1904` name a package version with a published
 vulnerability. They are warnings, except where the environment variable `CI` is `true`; how to

@@ -41,6 +41,13 @@ $modulePath    = Join-Path $env:ProgramFiles "WindowsPowerShell\Modules\$moduleN
 $transcriptDir = 'C:\ProgramData\AIOps\Transcripts'
 $scriptRoot    = Split-Path -Parent $MyInvocation.MyCommand.Path
 
+# The stamp names the version of this script that last ran to its end on this server. The SCCM
+# discovery script compares it, because what this script sets up (the transcript folder ACL, the
+# module) does not show which version did it. It is written as the last step, and removed first:
+# a run that stops half-way must not be covered by the stamp of an earlier one.
+$stampPath = Join-Path $modulePath 'AIOpsReader.registered'
+if (Test-Path -LiteralPath $stampPath) { Remove-Item -LiteralPath $stampPath -Force }
+
 # 0. WinRM service + HTTP listener (what a WinRM GPO would otherwise deliver).
 #    Never Enable-PSRemoting / Set-WSManQuickConfig / winrm quickconfig here: those create
 #    Windows Firewall rules (and -SkipNetworkProfileCheck adds the Public-profile rule).
@@ -97,8 +104,12 @@ New-ModuleManifest -Path (Join-Path $modulePath "$moduleName.psd1") -ModuleVersi
 #    the content between validation and registration - and a session configuration decides who
 #    may connect and whether the session runs as a local administrator. Program Files is
 #    writable by SYSTEM/Administrators only, and the role capability already lives there.
-$psscTemplate = Get-Content -Path (Join-Path $scriptRoot 'AIOpsReader.pssc') -Raw
-$psscContent  = $psscTemplate -replace '__AIOPS_PRINCIPAL__', $Principal
+#    Only the quoted key is replaced: Detect-AIOpsReader.ps1 puts the placeholder back into the
+#    registered file and compares the result with the template. Any other change made to the
+#    text here would make every server NonCompliant, and restart its WinRM, at every evaluation.
+#    An apostrophe in a group name is doubled, as a single-quoted string needs it.
+$psscTemplate = Get-Content -Path (Join-Path $scriptRoot 'AIOpsReader.pssc') -Raw -Encoding UTF8
+$psscContent  = $psscTemplate.Replace("'__AIOPS_PRINCIPAL__'", "'$($Principal.Replace("'", "''"))'")
 $psscPath     = Join-Path $modulePath 'AIOpsReader.generated.pssc'
 if (Test-Path -LiteralPath $psscPath) { Remove-Item -LiteralPath $psscPath -Force }
 
@@ -112,7 +123,9 @@ try {
     # 4. Register (replace an existing registration to pick up config changes).
     #    Both calls restart WinRM: every remote session on this host drops at that moment,
     #    including the one this script may have been started from (see Install-JeaEndpoint.ps1).
-    if (Get-PSSessionConfiguration -Name $endpointName -ErrorAction SilentlyContinue) {
+    #    Not Get-PSSessionConfiguration: it evaluates the registered file, and for a damaged one it
+    #    ends this script whatever -ErrorAction says, so that server could never be repaired.
+    if (Test-Path -LiteralPath "WSMan:\localhost\Plugin\$endpointName") {
         Unregister-PSSessionConfiguration -Name $endpointName -Force
     }
     Register-PSSessionConfiguration -Name $endpointName -Path $psscPath -Force | Out-Null
@@ -120,5 +133,8 @@ try {
     # Registration keeps its own copy; the generated file is not needed afterwards.
     Remove-Item -LiteralPath $psscPath -Force -ErrorAction SilentlyContinue
 }
+
+# 5. Everything above succeeded: leave the stamp.
+Set-Content -LiteralPath $stampPath -Value (Get-FileHash -LiteralPath $MyInvocation.MyCommand.Path -Algorithm SHA256).Hash -Encoding Ascii
 
 Write-Output "JEA endpoint '$endpointName' registered for principal '$Principal'."
