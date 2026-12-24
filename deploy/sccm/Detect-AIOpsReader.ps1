@@ -15,6 +15,10 @@
 # Run as SYSTEM (Get-PSSessionConfiguration requires elevation). Windows PowerShell 5.1.
 # Exactly one value is written to stdout on every path (SCCM reads compliance from stdout).
 $ErrorActionPreference = 'SilentlyContinue'
+# The preference does not cover terminating errors when the caller has a try block around this
+# script, and a damaged or missing registered file causes them. After such an error the script goes
+# on with its last line, so a value is written in any case.
+trap { continue }
 
 # SHA256 of the three files in deploy/jea as shipped in this repo.
 # REGENERATE A VALUE WHENEVER ITS FILE CHANGES, in the same commit - otherwise the baseline
@@ -24,7 +28,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 # cannot be read from there at discovery time; they are embedded here on purpose.
 $expectedPsrcHash     = '09C1F470ECC00A4D9A158849C42E811C09E8ECAD996D30316AD1B85FFB48B1E5'
 $expectedPsscHash     = 'FBE50E64E432FB9112723478918A0FE5F60D27800BF65EE565C2201C18FA162D'
-$expectedRegisterHash = 'C47A913183AA010792A0EB16DAE27B729662381C70F3F28A8B31A7DDE71FCDC7'
+$expectedRegisterHash = 'C852EB338F4A84D62A421B0904D82A8A3BBAE5F4B9EE9105410064086F121E38'
 
 $result = 'NonCompliant'
 
@@ -42,10 +46,10 @@ if ((Get-CimInstance Win32_OperatingSystem).ProductType -eq 2) {
         # Undo what the register script did to the template: Set-Content added a BOM and a line
         # end, and the principal took the place of the quoted placeholder. Only a line that is
         # nothing but a quoted key opening a table is touched, so a second role definition, or
-        # anything else that differs, changes the hash.
+        # anything else that differs, changes the hash. A doubled apostrophe belongs to the key.
         $registered = [string](Get-Content -LiteralPath $endpoint.ConfigFilePath -Raw -Encoding UTF8)
         $template   = $registered.Replace("`r`n", "`n").TrimEnd() + "`n"
-        $template   = $template -replace "(?m)^( *)'[^'=\n]+'( *= *@\{)$", '$1''__AIOPS_PRINCIPAL__''$2'
+        $template   = $template -replace "(?m)^( *)'(?:[^'=\n]|'')+'( *= *@\{)$", '$1''__AIOPS_PRINCIPAL__''$2'
         $psscStream = New-Object System.IO.MemoryStream (, [System.Text.Encoding]::UTF8.GetBytes($template))
         $psscHash   = (Get-FileHash -InputStream $psscStream -Algorithm SHA256).Hash
 

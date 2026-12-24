@@ -36,12 +36,19 @@ public sealed class SccmBaselineTests : IDisposable
     [Theory]
     [InlineData(Principal)]
     [InlineData(@"CONTOSO\İzleme Işığı Grubu")]
+    [InlineData(@"CONTOSO\O'Brien Team")]
     public async Task A_server_the_current_scripts_registered_is_compliant(string principal)
         => Assert.Equal("Compliant", await DetectAsync("Register", principal));
 
     [Fact]
     public async Task Registering_again_keeps_the_server_compliant()
         => Assert.Equal("Compliant", await DetectAsync("Register; Register"));
+
+    [Theory]
+    [InlineData("''")]
+    [InlineData("([System.IO.File]::ReadAllText($registered).Substring(0, 500))")]
+    public async Task Registering_again_repairs_a_registered_file_that_no_longer_parses(string content)
+        => Assert.Equal("Compliant", await DetectAsync($"Register; [System.IO.File]::WriteAllText($registered, {content}); Register"));
 
     [Theory]
     [InlineData("AIOpsReader.psrc")]
@@ -64,6 +71,7 @@ public sealed class SccmBaselineTests : IDisposable
     [InlineData("Register; Edit $registered 'NoLanguage' 'FullLanguage'")]
     [InlineData(@"Register; Edit $registered ""    RoleDefinitions      = @{"" ""    RoleDefinitions      = @{`n        'CONTOSO\Everybody' = @{ RoleCapabilities = 'AIOpsReader' }""")]
     [InlineData(@"Register; Edit $registered ""    RoleDefinitions      = @{"" ""    RoleDefinitions      = @{`n        'CONTOSO\Everybody' = @{`n            RoleCapabilities = 'AIOpsReader'`n        }""")]
+    [InlineData("Register; [System.IO.File]::WriteAllText($registered, '')")]
     // A later run stopped before it registered anything.
     [InlineData("Register; $global:invalidConfiguration = $true; try { Register } catch { }")]
     public async Task Anything_else_is_not_compliant(string steps)
@@ -93,12 +101,16 @@ public sealed class SccmBaselineTests : IDisposable
 
             function Get-CimInstance { [pscustomobject]@{ ProductType = $global:productType } }
 
-            # Like the real cmdlets: registration copies the file, and a query returns its path.
+            # Like the real cmdlets: registration copies the file, and a query evaluates the copy, which
+            # ends in an error that -ErrorAction does not silence when it is damaged, and returns its path.
             function Register-PSSessionConfiguration { param($Name, $Path, [switch]$Force) Copy-Item -LiteralPath $Path $registered; $global:endpoint = $true }
             function Unregister-PSSessionConfiguration { param($Name, [switch]$Force) Remove-Item $registered; $global:endpoint = $false }
             function Get-PSSessionConfiguration {
                 [CmdletBinding()] param($Name)
                 if (-not $global:endpoint) { Write-Error "No session configuration matches criteria '$Name'."; return }
+                if (Test-Path $registered) {
+                    try { $null = Invoke-Expression (Get-Content $registered -Raw) } catch { $PSCmdlet.ThrowTerminatingError($_) }
+                }
                 if ($global:withoutFile) { [pscustomobject]@{ Name = $Name } } else { [pscustomobject]@{ Name = $Name; ConfigFilePath = $registered } }
             }
             function Test-PSSessionConfigurationFile {
@@ -106,10 +118,13 @@ public sealed class SccmBaselineTests : IDisposable
                 -not $global:invalidConfiguration -and (Microsoft.PowerShell.Core\Test-PSSessionConfigurationFile -Path $Path)
             }
 
-            # The transcript folder has a fixed path outside the sandbox: pretend it is there.
+            # The transcript folder has a fixed path outside the sandbox: pretend it is there. The
+            # endpoint is looked up on the WSMan: drive.
             function Test-Path {
                 param([Parameter(Position = 0)] $Path, $LiteralPath, $PathType)
-                if ($Path -eq $transcripts) { $true } else { Microsoft.PowerShell.Management\Test-Path @PSBoundParameters }
+                if ($Path -eq $transcripts) { $true }
+                elseif ($LiteralPath -eq 'WSMan:\localhost\Plugin\AIOpsReader') { [bool]$global:endpoint }
+                else { Microsoft.PowerShell.Management\Test-Path @PSBoundParameters }
             }
             function Get-Item {
                 param([Parameter(Position = 0)] $Path, $LiteralPath, [switch]$Force)
@@ -117,7 +132,7 @@ public sealed class SccmBaselineTests : IDisposable
                 [pscustomobject]@{} | Add-Member -MemberType ScriptMethod -Name SetAccessControl -Value { param($acl) } -PassThru
             }
 
-            function Register { $null = & "$stage\Register-AIOpsReader.ps1" -Principal '{{principal}}' -WarningAction SilentlyContinue }
+            function Register { $null = & "$stage\Register-AIOpsReader.ps1" -Principal '{{principal.Replace("'", "''")}}' -WarningAction SilentlyContinue }
             function Edit($file, $old, $new) {
                 $text = [System.IO.File]::ReadAllText($file)
                 if (-not $text.Contains($old)) { throw "'$old' is not in $file" }
@@ -125,7 +140,9 @@ public sealed class SccmBaselineTests : IDisposable
             }
 
             {{steps}}
-            & '{{RepoFile("deploy/sccm/Detect-AIOpsReader.ps1")}}'
+            # In a try block, which turns every terminating error in the script into the end of it: how the
+            # SCCM client calls the script is not known, and a value has to come out either way.
+            try { & '{{RepoFile("deploy/sccm/Detect-AIOpsReader.ps1")}}' } catch { "ended without a value: $_" }
             """);
 
         Assert.True(exitCode == 0 && errors.Length == 0, output + errors);

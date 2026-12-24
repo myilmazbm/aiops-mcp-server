@@ -107,8 +107,9 @@ New-ModuleManifest -Path (Join-Path $modulePath "$moduleName.psd1") -ModuleVersi
 #    Only the quoted key is replaced: Detect-AIOpsReader.ps1 puts the placeholder back into the
 #    registered file and compares the result with the template. Any other change made to the
 #    text here would make every server NonCompliant, and restart its WinRM, at every evaluation.
+#    An apostrophe in a group name is doubled, as a single-quoted string needs it.
 $psscTemplate = Get-Content -Path (Join-Path $scriptRoot 'AIOpsReader.pssc') -Raw -Encoding UTF8
-$psscContent  = $psscTemplate.Replace("'__AIOPS_PRINCIPAL__'", "'$Principal'")
+$psscContent  = $psscTemplate.Replace("'__AIOPS_PRINCIPAL__'", "'$($Principal.Replace("'", "''"))'")
 $psscPath     = Join-Path $modulePath 'AIOpsReader.generated.pssc'
 if (Test-Path -LiteralPath $psscPath) { Remove-Item -LiteralPath $psscPath -Force }
 
@@ -122,7 +123,9 @@ try {
     # 4. Register (replace an existing registration to pick up config changes).
     #    Both calls restart WinRM: every remote session on this host drops at that moment,
     #    including the one this script may have been started from (see Install-JeaEndpoint.ps1).
-    if (Get-PSSessionConfiguration -Name $endpointName -ErrorAction SilentlyContinue) {
+    #    Not Get-PSSessionConfiguration: it evaluates the registered file, and for a damaged one it
+    #    ends this script whatever -ErrorAction says, so that server could never be repaired.
+    if (Test-Path -LiteralPath "WSMan:\localhost\Plugin\$endpointName") {
         Unregister-PSSessionConfiguration -Name $endpointName -Force
     }
     Register-PSSessionConfiguration -Name $endpointName -Path $psscPath -Force | Out-Null
