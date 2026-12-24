@@ -73,7 +73,7 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
         await index.UpsertAsync("SQL01", null, [1f, 0f, 0f, 0f], "server: SQL01\nsoftware: SQL Server", collectedAt, CancellationToken.None);
         await index.UpsertAsync("WEB01", null, [0f, 1f, 0f, 0f], "server: WEB01\nsoftware: IIS", collectedAt, CancellationToken.None);
 
-        var hits = (await index.SearchAsync([0.9f, 0.1f, 0f, 0f], limit: 2, includeLinux: false, CancellationToken.None))!;
+        var hits = (await index.SearchAsync([0.9f, 0.1f, 0f, 0f], limit: 2, ["sql01", "web01"], [], CancellationToken.None))!;
 
         Assert.Equal(2, hits.Count);
         Assert.Equal("SQL01", hits[0].Server); // closest first
@@ -92,7 +92,7 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
         await index.UpsertAsync("srv1.contoso.local", null, [1f, 0f, 0f, 0f], "old summary", now, CancellationToken.None);
         await index.UpsertAsync("SRV1.CONTOSO.LOCAL", null, [1f, 0f, 0f, 0f], "new summary", now, CancellationToken.None);
 
-        var hits = (await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, includeLinux: true, CancellationToken.None))!;
+        var hits = (await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, ["srv1.contoso.local", "SRV1.CONTOSO.LOCAL"], [], CancellationToken.None))!;
 
         var hit = Assert.Single(hits); // one point, not two
         Assert.Equal("new summary", hit.Summary);
@@ -104,23 +104,28 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
         Skip.IfNot(_available, "Qdrant not reachable");
         var index = CreateIndex();
         var now = DateTimeOffset.UtcNow;
+        string[] windows = ["web01"];
+        string[] linux = ["web01", "lnx01"];
 
         // Before the first upsert there is no collection.
         await index.DeleteAsync("web01", "linux", CancellationToken.None);
-        Assert.Null(await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, includeLinux: true, CancellationToken.None));
+        Assert.Null(await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, [.. windows], [.. linux], CancellationToken.None));
 
         await index.UpsertAsync("web01", null, [1f, 0f, 0f, 0f], "windows summary", now, CancellationToken.None);
         await index.UpsertAsync("web01", "linux", [1f, 0f, 0f, 0f], "linux summary", now, CancellationToken.None);
         await index.UpsertAsync("lnx01", "linux", [1f, 0f, 0f, 0f], "linux summary", now, CancellationToken.None);
-        var hits = (await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, includeLinux: true, CancellationToken.None))!;
+        var hits = (await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, [.. windows], [.. linux], CancellationToken.None))!;
         Assert.Equal([null, "linux", "linux"], hits.Select(h => h.Platform).Order());
 
-        // Left out before the limit applies.
-        hits = (await index.SearchAsync([1f, 0f, 0f, 0f], limit: 1, includeLinux: false, CancellationToken.None))!;
+        // The others are left out before the limit applies, whichever platform they have.
+        hits = (await index.SearchAsync([1f, 0f, 0f, 0f], limit: 1, windows, [], CancellationToken.None))!;
         Assert.Equal("windows summary", Assert.Single(hits).Summary);
+        hits = (await index.SearchAsync([1f, 0f, 0f, 0f], limit: 1, [], ["LNX01"], CancellationToken.None))!;
+        Assert.Equal("lnx01", Assert.Single(hits).Server);
+        Assert.Empty((await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, ["lnx01"], [], CancellationToken.None))!);
 
         await index.DeleteAsync("WEB01", "linux", CancellationToken.None);
-        hits = (await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, includeLinux: true, CancellationToken.None))!;
+        hits = (await index.SearchAsync([1f, 0f, 0f, 0f], limit: 10, [.. windows], [.. linux], CancellationToken.None))!;
         Assert.Equal(["lnx01", "web01"], hits.Select(h => h.Server).Order());
     }
 
@@ -136,7 +141,7 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
         // Like the servers of a night: all find out at the same time.
         await Task.WhenAll(Enumerable.Range(1, 20).Select(i => index.UpsertAsync($"srv{i}", null, [1f, 0f, 0f, 0f], "new", DateTimeOffset.UtcNow, CancellationToken.None)));
 
-        Assert.Equal(20, (await index.SearchAsync([1f, 0f, 0f, 0f], limit: 100, includeLinux: false, CancellationToken.None))!.Count);
+        Assert.Equal(20, (await index.SearchAsync([1f, 0f, 0f, 0f], limit: 100, [.. Enumerable.Range(1, 500).Select(i => $"srv{i}")], [], CancellationToken.None))!.Count);
     }
 
     /// <summary>Stands in for bge-m3: texts that share words are close. It knows nothing of meaning.</summary>
@@ -156,8 +161,18 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
     {
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, LinuxSnapshot> _rows = new();
         public Task<LinuxSnapshot?> FindAsync(string server, CancellationToken cancellationToken) => Task.FromResult(_rows.GetValueOrDefault(server));
-        public Task<IReadOnlyList<string>> ListServersAsync(CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>>([.. _rows.Keys]);
-        public Task DeleteAsync(string server, CancellationToken cancellationToken) => Task.FromResult(_rows.TryRemove(server, out _));
+        public Task<IReadOnlyList<string>> ListServersAsync(DateTimeOffset before, CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<string>>([.. _rows.Values.Where(r => r.CollectedAt < before).Select(r => r.Server)]);
+        public void Age(TimeSpan by)
+        {
+            foreach (var row in _rows.Values)
+                _rows[row.Server] = row with { CollectedAt = row.CollectedAt - by };
+        }
+        public async Task<bool> DeleteAsync(string server, DateTimeOffset before, Func<CancellationToken, Task> deleteTheRest, CancellationToken cancellationToken)
+        {
+            await deleteTheRest(cancellationToken);
+            return _rows.TryRemove(server, out _);
+        }
         public Task UpsertAsync(LinuxSnapshot snapshot, CancellationToken cancellationToken)
         {
             _rows[snapshot.Server] = snapshot;
@@ -173,7 +188,7 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
         var embedder = new WordEmbedder();
         var indexer = new QdrantInventoryIndexer(embedder, index);
         var repository = new MemoryRepository();
-        var inventory = Options.Create(new InventoryOptions { QdrantEndpoint = Endpoint, QdrantCollection = _collection, EmbeddingEndpoint = "http://unused" });
+        var inventory = Options.Create(new InventoryOptions { QdrantEndpoint = Endpoint, QdrantCollection = _collection, EmbeddingEndpoint = "http://unused", Servers = ["web01.contoso.local"] });
         string[] servers = ["web01.contoso.local", "db01.contoso.local"];
 
         LinuxOptions Linux(string[] names) => new() { Servers = names, KnownHostsFile = @"C:\known_hosts" };
@@ -186,10 +201,10 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
             Options.Create(Linux(servers)), NullLoggerFactory.Instance, query, CancellationToken.None);
 
         await SweepAsync(servers);
-        await indexer.IndexAsync(new InventorySnapshot
+        await indexer.IndexAsync(new WindowsSnapshot(new InventorySnapshot
         {
             Server = "web01.contoso.local", CollectedAt = DateTimeOffset.UtcNow, Software = [new SoftwareDto { Name = "Exchange", Version = "15.2" }],
-        }, CancellationToken.None);
+        }, new Dictionary<string, SectionNote>()), CancellationToken.None);
 
         var found = (await SearchAsync("which linux server runs postgresql-server")).Results;
         Assert.Equal(("db01.contoso.local", "linux"), (found[0].Server, found[0].Platform));
@@ -197,7 +212,8 @@ public sealed class QdrantVectorIndexTests : IAsyncLifetime
         Assert.True(found[0].Score > found[1].Score);
         Assert.Equal(("web01.contoso.local", "windows"), ((await SearchAsync("exchange")).Results[0].Server, (await SearchAsync("exchange")).Results[0].Platform));
 
-        // The next night, one has left the configuration. The Windows server of the other name stays.
+        // A week later, one has left the configuration. The Windows server of the other name stays.
+        repository.Age(TimeSpan.FromDays(8));
         await SweepAsync(servers[..1]);
         found = (await SearchAsync("which linux server runs postgresql-server")).Results;
         Assert.Equal([("web01.contoso.local", "linux"), ("web01.contoso.local", "windows")], found.Select(h => (h.Server, h.Platform!)).Order());

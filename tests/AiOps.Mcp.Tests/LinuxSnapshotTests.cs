@@ -261,7 +261,7 @@ public class LinuxSnapshotTests
     {
         var notes = Night(1, Unreadable, From(WithPackage("old"))).Notes;
 
-        Assert.Equal(notes, SqlLinuxInventoryRepository.ReadNotes(JsonSerializer.Serialize(notes, LinuxSnapshot.Json)));
-        Assert.Empty(SqlLinuxInventoryRepository.ReadNotes(null));
+        Assert.Equal(notes, SectionNote.Read(JsonSerializer.Serialize(notes, LinuxSnapshot.Json)));
+        Assert.Empty(SectionNote.Read(null));
     }
 }

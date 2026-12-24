@@ -33,7 +33,7 @@ public static class SearchInventoryTool
                 "search_inventory is not configured: set Inventory:EmbeddingEndpoint and Inventory:QdrantEndpoint.");
 
         var stopwatch = Stopwatch.StartNew();
-        var hits = await SimilarAsync(embeddingClient, vectorIndex, query, includeLinux: false, cancellationToken).ConfigureAwait(false)
+        var hits = await SimilarAsync(embeddingClient, vectorIndex, query, options.Value.Servers, [], cancellationToken).ConfigureAwait(false)
             ?? throw new McpException("search_inventory has no index yet. The nightly inventory sweep creates it; if a night has passed since the installation, see the log of the service.");
 
         loggerFactory.CreateLogger("AiOps.Mcp.Tools.search_inventory").LogInformation(
@@ -48,10 +48,10 @@ public static class SearchInventoryTool
 
     /// <summary>The servers whose summaries are closest to the query; null without a collection.</summary>
     internal static async Task<IReadOnlyList<VectorHit>?> SimilarAsync(
-        IEmbeddingClient embeddingClient, IVectorIndex vectorIndex, string query, bool includeLinux, CancellationToken cancellationToken)
+        IEmbeddingClient embeddingClient, IVectorIndex vectorIndex, string query, string[] windowsServers, string[] linuxServers, CancellationToken cancellationToken)
     {
         var vectors = await embeddingClient.EmbedAsync([query.Trim()], cancellationToken).ConfigureAwait(false);
-        return await vectorIndex.SearchAsync(vectors[0], ResultLimit, includeLinux, cancellationToken).ConfigureAwait(false);
+        return await vectorIndex.SearchAsync(vectors[0], ResultLimit, windowsServers, linuxServers, cancellationToken).ConfigureAwait(false);
     }
 
     internal static InventorySearchHit ToHit(VectorHit hit) => new()

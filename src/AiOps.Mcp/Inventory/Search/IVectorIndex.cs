@@ -23,12 +23,13 @@ public interface IVectorIndex
     Task UpsertAsync(string server, string? platform, float[] vector, string summary, DateTimeOffset collectedAt, CancellationToken cancellationToken);
     Task DeleteAsync(string server, string? platform, CancellationToken cancellationToken);
 
-    /// <param name="includeLinux">
-    /// False when no Linux servers are configured. Points left from a time when there were some
-    /// must not count toward the limit, because no sweep removes them any more.
-    /// </param>
+    /// <summary>
+    /// Searches these servers only. Points of others are left from an earlier configuration and must
+    /// not count toward the limit; without a server of their platform no sweep ever removes them.
+    /// </summary>
     /// <returns>Null while there is no collection: the sweep creates it.</returns>
-    Task<IReadOnlyList<VectorHit>?> SearchAsync(float[] vector, int limit, bool includeLinux, CancellationToken cancellationToken);
+    Task<IReadOnlyList<VectorHit>?> SearchAsync(
+        float[] vector, int limit, IReadOnlyCollection<string> windowsServers, IReadOnlyCollection<string> linuxServers, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -117,10 +118,18 @@ public sealed class QdrantVectorIndex : IVectorIndex
         }
     }
 
-    public async Task<IReadOnlyList<VectorHit>?> SearchAsync(float[] vector, int limit, bool includeLinux, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<VectorHit>?> SearchAsync(
+        float[] vector, int limit, IReadOnlyCollection<string> windowsServers, IReadOnlyCollection<string> linuxServers, CancellationToken cancellationToken)
     {
-        // Only the points of Linux servers have the field.
-        var filter = includeLinux ? null : new Filter { Must = { Conditions.IsEmpty("platform") } };
+        // A list from a settings file can have a null.
+        List<Guid> ids =
+        [
+            .. windowsServers.OfType<string>().Select(s => PointId(s)),
+            .. linuxServers.OfType<string>().Select(s => PointId(s, InventoryPlatform.Linux)),
+        ];
+        if (ids.Count == 0)
+            return [];
+        var filter = new Filter { Must = { Conditions.HasId(ids) } };
         IReadOnlyList<ScoredPoint> hits;
         try
         {

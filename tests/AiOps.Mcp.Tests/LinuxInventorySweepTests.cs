@@ -76,7 +76,14 @@ public class LinuxInventorySweepTests
     }
 
     private void Stores(params string[] servers)
-        => _repository.ListServersAsync(Arg.Any<CancellationToken>()).Returns(servers);
+    {
+        _repository.ListServersAsync(Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>()).Returns(servers);
+        _repository.DeleteAsync(default!, default, default!, default).ReturnsForAnyArgs(async call =>
+        {
+            await call.Arg<Func<CancellationToken, Task>>()(default);
+            return true;
+        });
+    }
 
     [Fact]
     public async Task Every_server_is_asked_once_for_everything()
@@ -141,8 +148,8 @@ public class LinuxInventorySweepTests
 
         Assert.Empty(_stored);
         Assert.Empty(_indexed);
-        await _indexer.DidNotReceiveWithAnyArgs().RemoveLinuxAsync(default!, default);
-        await _repository.DidNotReceiveWithAnyArgs().DeleteAsync(default!, default);
+        await _indexer.DidNotReceiveWithAnyArgs().RemoveAsync(default!, default, default);
+        await _repository.DidNotReceiveWithAnyArgs().DeleteAsync(default!, default, default!, default);
         Assert.Contains(_log.Lines, l => l.Level == level && l.Text.Contains("lnx01", StringComparison.Ordinal) && l.Text.Contains(reason, StringComparison.Ordinal));
     }
 
@@ -185,42 +192,39 @@ public class LinuxInventorySweepTests
     }
 
     [Fact]
-    public async Task A_server_that_is_no_longer_configured_is_removed_vector_first()
+    public async Task A_server_that_is_no_longer_configured_is_removed_with_its_vector()
     {
         Stores("LNX01", "dead", "retired");
 
         await Sweep(s => s == "dead" ? Failed(ServerCallStatus.Unreachable, "timeout") : Ok(Healthy), "lnx01", "dead").SweepOnceAsync(default);
 
-        Received.InOrder(() =>
-        {
-            _indexer.RemoveLinuxAsync("retired", Arg.Any<CancellationToken>());
-            _repository.DeleteAsync("retired", Arg.Any<CancellationToken>());
-        });
-        await _repository.ReceivedWithAnyArgs(1).DeleteAsync(default!, default);
+        await _indexer.Received(1).RemoveAsync("retired", "linux", Arg.Any<CancellationToken>());
+        await _repository.ReceivedWithAnyArgs(1).DeleteAsync(default!, default, default!, default);
         Assert.Contains(_log.Lines, l => l.Text.Contains("1 removed", StringComparison.Ordinal));
     }
 
     [Fact]
-    public async Task The_row_stays_while_its_vector_cannot_be_deleted()
+    public async Task One_that_cannot_be_removed_does_not_stop_the_others()
     {
         Stores("retired1", "retired2");
-        _indexer.RemoveLinuxAsync("retired1", Arg.Any<CancellationToken>()).ThrowsAsync(new InvalidOperationException("qdrant down"));
+        _indexer.RemoveAsync("retired1", "linux", Arg.Any<CancellationToken>()).ThrowsAsync(new InvalidOperationException("qdrant down"));
 
         await Sweep(_ => Ok(Healthy), "lnx01").SweepOnceAsync(default);
 
-        await _repository.DidNotReceive().DeleteAsync("retired1", Arg.Any<CancellationToken>());
-        await _repository.Received(1).DeleteAsync("retired2", Arg.Any<CancellationToken>());
+        await _indexer.Received(1).RemoveAsync("retired2", "linux", Arg.Any<CancellationToken>());
+        Assert.Contains(_log.Lines, l => l.Level == LogLevel.Error && l.Text.Contains("retired1", StringComparison.Ordinal));
+        Assert.Contains(_log.Lines, l => l.Text.Contains("1 removed", StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task A_list_that_cannot_be_read_removes_nothing_and_fails_nothing()
     {
-        _repository.ListServersAsync(Arg.Any<CancellationToken>()).ThrowsAsync(new InvalidOperationException("sql down"));
+        _repository.ListServersAsync(Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>()).ThrowsAsync(new InvalidOperationException("sql down"));
 
         await Sweep(_ => Ok(Healthy), "lnx01").SweepOnceAsync(default);
 
         Assert.Single(_stored);
-        await _repository.DidNotReceiveWithAnyArgs().DeleteAsync(default!, default);
+        await _repository.DidNotReceiveWithAnyArgs().DeleteAsync(default!, default, default!, default);
     }
 
     [Fact]

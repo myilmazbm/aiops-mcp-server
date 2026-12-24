@@ -128,7 +128,8 @@ public sealed class NightlyInventoryService(
         var repository = serviceProvider.GetRequiredService<IInventoryRepository>();
 
         logger.LogInformation("Inventory sweep starting for {ServerCount} servers", _options.Servers.Length);
-        var succeeded = 0;
+        var stored = 0;
+        var incomplete = 0;
         var skipped = 0;
         var failed = 0;
 
@@ -143,24 +144,39 @@ public sealed class NightlyInventoryService(
                     var result = await collector.CollectAsync(server, InventoryCollector.AllSections, cancellationToken)
                         .ConfigureAwait(false);
 
-                    // Never overwrite a good snapshot with an empty one from a dead server, nor with
-                    // one that lacks what was not answered in time: the rows would keep the old
-                    // section, but under a new date, and the search vector would lose it.
-                    if (result.Outcomes.FirstOrDefault(o => o.Unreachable || o.TimedOut) is { } missing)
+                    // Never overwrite a good snapshot with an empty one.
+                    var snapshot = WindowsSnapshot.From(result);
+                    var problems = SectionNote.Describe(snapshot.Notes);
+                    if (snapshot.Empty && result.Outcomes[^1] is { Unreachable: true } last)
                     {
                         Interlocked.Increment(ref skipped);
-                        logger.LogWarning("Sweep skipped {Server}, no answer for {Section}: {Error}", server, missing.Section, missing.Error);
+                        logger.LogWarning("Inventory sweep skipped unreachable server {Server}: {Error}", server, last.Error);
                         return null;
                     }
 
-                    await repository.UpsertAsync(result.Snapshot, cancellationToken).ConfigureAwait(false);
-                    Interlocked.Increment(ref succeeded);
+                    if (snapshot.Empty)
+                    {
+                        Interlocked.Increment(ref failed);
+                        logger.LogError("Inventory sweep failed for server {Server}, no section could be read: {Problems}", server, problems);
+                        return null;
+                    }
+
+                    if (snapshot.Notes.Count > 0)
+                    {
+                        logger.LogWarning("Inventory of {Server} is incomplete: {Problems}", server, problems);
+                        snapshot = snapshot.MergedWith(await repository.FindAsync(server, cancellationToken).ConfigureAwait(false));
+                    }
+
+                    await repository.UpsertAsync(snapshot, cancellationToken).ConfigureAwait(false);
+                    Interlocked.Increment(ref stored);
+                    if (snapshot.Notes.Count > 0)
+                        Interlocked.Increment(ref incomplete);
 
                     // Semantic indexing is best-effort: an embedding/Qdrant outage must not
                     // count the server as failed — the SQL snapshot above is already saved.
                     try
                     {
-                        await indexer.IndexAsync(result.Snapshot, cancellationToken).ConfigureAwait(false);
+                        await indexer.IndexAsync(snapshot, cancellationToken).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
@@ -178,15 +194,19 @@ public sealed class NightlyInventoryService(
                 catch (Exception ex)
                 {
                     Interlocked.Increment(ref failed);
-                    logger.LogError(ex, "Sweep failed for server {Server}", server);
+                    logger.LogError(ex, "Inventory sweep failed for server {Server}", server);
                 }
 
                 return null;
             },
             cancellationToken).ConfigureAwait(false);
 
+        // When not one server could be read, the list itself may be wrong: "a,b" as one name.
+        var removed = stored == 0 ? 0 : await RetiredServers.RemoveAsync(
+            repository, indexer, platform: null, _options.Servers, "Inventory:Servers", logger, cancellationToken).ConfigureAwait(false);
+
         logger.LogInformation(
-            "Inventory sweep finished: {Succeeded} upserted, {Skipped} without a full answer, {Failed} failed",
-            succeeded, skipped, failed);
+            "Inventory sweep finished: {Stored} stored ({Incomplete} incomplete), {Skipped} unreachable, {Failed} failed, {Removed} removed",
+            stored, incomplete, skipped, failed, removed);
     }
 }

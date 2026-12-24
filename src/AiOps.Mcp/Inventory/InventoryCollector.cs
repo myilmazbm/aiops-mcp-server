@@ -20,7 +20,8 @@ public sealed class InventoryCollector(IRemoteExecutor executor)
     private const string UninstallKey32 = @"HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*";
     private const string GpoHistoryKey = @"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History\*\*";
 
-    public sealed record SectionOutcome(string Section, string? Error, bool Truncated, bool Unreachable, bool TimedOut = false);
+    /// <param name="Gap">The section was read, but this is missing from its rows.</param>
+    public sealed record SectionOutcome(string Section, string? Error, bool Truncated, bool Unreachable, bool TimedOut = false, string? Gap = null);
 
     public sealed record CollectResult(InventorySnapshot Snapshot, IReadOnlyList<SectionOutcome> Outcomes);
 
@@ -157,7 +158,11 @@ public sealed class InventoryCollector(IRemoteExecutor executor)
             server, RemoteCommand.Create(FleetCommands.GetProcess), cancellationToken).ConfigureAwait(false);
 
         // Partial output alongside errors is still usable; only an unreachable/empty call is skipped.
-        if (processCall.Status != ServerCallStatus.Unreachable && processCall.Output.Count > 0)
+        if (processCall.Status == ServerCallStatus.Unreachable || processCall.Output.Count == 0)
+        {
+            outcome = outcome with { Gap = $"no process names: {processCall.Error ?? "the list is empty"}" };
+        }
+        else
         {
             var names = new Dictionary<int, string>();
             foreach (var process in processCall.Output)

@@ -27,7 +27,7 @@ public class QdrantVectorIndexTests
         var index = CreateIndex(listener);
 
         await Task.WhenAll(
-            EndsAsync(index.SearchAsync([1f], 10, includeLinux: true, CancellationToken.None)),
+            EndsAsync(index.SearchAsync([1f], 10, ["srv1"], [], CancellationToken.None)),
             EndsAsync(index.UpsertAsync("lnx01", "linux", [1f], "summary", DateTimeOffset.UtcNow, CancellationToken.None)),
             EndsAsync(index.DeleteAsync("lnx01", "linux", CancellationToken.None)));
 
@@ -87,8 +87,29 @@ public class QdrantVectorIndexTests
         Assert.Equal(StatusCode.InvalidArgument, error.StatusCode);
     }
 
+    [Fact]
+    public async Task Only_the_points_of_the_given_servers_are_searched()
+    {
+        var requests = new List<SearchPoints>();
+        await using var qdrant = await FakeAsync(
+            _ => (StatusCode.OK, new SearchResponse { Result = { new ScoredPoint { Id = QdrantVectorIndex.PointId("srv1"), Score = 0.5f } } }),
+            body => requests.Add(SearchPoints.Parser.ParseFrom(body)));
+        var index = CreateIndex(new Uri(qdrant.Urls.Single()).Port, TimeSpan.FromSeconds(30));
+
+        Assert.Single((await index.SearchAsync([1f], 10, ["srv1", null!, "web01"], [null!, "web01"], CancellationToken.None))!);
+        // Without a server there is nothing to ask for; an empty condition could mean "all".
+        Assert.Empty((await index.SearchAsync([1f], 10, [], [], CancellationToken.None))!);
+
+        // In the request, so that the limit counts only them.
+        var request = Assert.Single(requests);
+        Assert.Equal(10ul, request.Limit);
+        Assert.Equal(
+            [QdrantVectorIndex.PointId("SRV1"), QdrantVectorIndex.PointId("WEB01"), QdrantVectorIndex.PointId("WEB01", "linux")],
+            Assert.Single(request.Filter.Must).HasId.HasId.Select(id => Guid.Parse(id.Uuid)));
+    }
+
     /// <summary>Speaks just enough gRPC to give one answer per call.</summary>
-    private static async Task<WebApplication> FakeAsync(Func<string, (StatusCode Status, IMessage? Message)> answer)
+    private static async Task<WebApplication> FakeAsync(Func<string, (StatusCode Status, IMessage? Message)> answer, Action<byte[]>? asked = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -96,7 +117,9 @@ public class QdrantVectorIndexTests
         var app = builder.Build();
         app.Run(async context =>
         {
-            await context.Request.Body.CopyToAsync(Stream.Null);
+            using var question = new MemoryStream();
+            await context.Request.Body.CopyToAsync(question);
+            asked?.Invoke(question.ToArray()[5..]);
             var (status, message) = answer(context.Request.Path);
             context.Response.ContentType = "application/grpc";
             context.Response.DeclareTrailer("grpc-status");

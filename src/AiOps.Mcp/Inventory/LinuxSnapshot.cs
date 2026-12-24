@@ -5,11 +5,6 @@ using AiOps.Contracts;
 
 namespace AiOps.Mcp.Inventory;
 
-/// <param name="Problem">Why the section is not what the server has now.</param>
-/// <param name="KeptFrom">The stored rows are from this earlier run; null when they are from this one, or there are none.</param>
-/// <param name="Incomplete">The stored rows are themselves incomplete, or there are none.</param>
-public sealed record SectionNote(string Problem, DateTimeOffset? KeptFrom, bool Incomplete);
-
 /// <summary>
 /// What the nightly sweep stores of one Linux server. The sections are JSON already, so that
 /// merging two runs does not depend on what is in them.
@@ -18,14 +13,6 @@ public sealed record LinuxSnapshot
 {
     /// <summary>Row limit of the aiops-reader role; the caps on bytes below are the ones that count.</summary>
     public const int MaxRows = 5000;
-
-    /// <summary>
-    /// Yesterday's complete list is better than one that a timeout cut. But some servers print a
-    /// warning on every run, and theirs must not stay at the state of the first warning forever.
-    /// </summary>
-    internal static readonly TimeSpan KeepComplete = TimeSpan.FromDays(7);
-
-    private const int MaxProblemLength = 200;
 
     /// <summary>The default encoder writes pure ASCII, which the varchar columns rely on.</summary>
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -88,7 +75,7 @@ public sealed record LinuxSnapshot
             if (json is not null)
                 sections[section] = json;
             if ((Reported(section) ?? problem) is { } text)
-                notes[section] = new SectionNote(TextUtil.Truncate(text, MaxProblemLength), KeptFrom: null, Incomplete: true);
+                notes[section] = new SectionNote(TextUtil.Truncate(text, SectionNote.MaxProblemLength), KeptFrom: null, Incomplete: true);
         }
 
         string? Reported(string section)
@@ -115,7 +102,7 @@ public sealed record LinuxSnapshot
             var earlier = previous.Notes.GetValueOrDefault(section);
             var from = earlier?.KeptFrom ?? previous.CollectedAt;
             var complete = earlier is not { Incomplete: true };
-            if (Sections.ContainsKey(section) && !(complete && CollectedAt - from <= KeepComplete))
+            if (Sections.ContainsKey(section) && !(complete && CollectedAt - from <= SectionNote.KeepComplete))
                 continue;
 
             sections[section] = rows;

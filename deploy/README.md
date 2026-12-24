@@ -251,7 +251,7 @@ the settings ending in `File` name a file that holds one.
 | `Directory:DefaultSearchBase` | — | Search base DN. Empty = the domain's default naming context. |
 | `Directory:PageSize`, `TimeoutSeconds` | — | LDAP paging and bind/search timeout. |
 | `Inventory:SqlConnectionString` | `-SqlServer` | Integrated security only. Empty disables persistence (`get_inventory` still works live). |
-| `Inventory:Servers` | `-Servers` | Fleet (Windows) servers of the nightly inventory sweep, by DNS name. |
+| `Inventory:Servers` | `-Servers` | Fleet (Windows) servers of the nightly inventory sweep, by DNS name. A server that is no longer in the list is not found by `search_inventory` any more, and the sweep deletes its stored inventory once that is a week old. MCP hosts with different lists can therefore share a database, but each also deletes the servers that another one has not reached for a week. |
 | `Inventory:NightlyHourLocal` | — | Local hour (0–23) at which the sweep starts. |
 | `Inventory:EmbeddingEndpoint` | `-EmbeddingEndpoint` | OpenAI-compatible embedding service, e.g. `http://<embedding-host>:8000`. |
 | `Inventory:QdrantEndpoint` | `-QdrantEndpoint` | e.g. `http://<qdrant-host>:6334`. `search_inventory` needs both endpoints; with either empty it is disabled. With `Linux:Servers` set, its literal search works on SQL alone (§10). |
@@ -409,14 +409,16 @@ the gMSA from the "Read-Only Operators" user role.
 **Linux server** (root, from a copy of `deploy/linux`): `bash uninstall-aiops-reader.sh`. It
 removes the account, the role and its sshd settings, and reloads sshd.
 
-Take the server out of `Linux:Servers` as well: the next nightly sweep then removes its stored
-inventory. When the list becomes empty there is no such sweep any more, and the rows stay until
-you delete them. The entries in Qdrant stay too, but `search_inventory` leaves them out. To remove
-them, delete the collection (`aiops-inventory`) and restart the service: the next sweep of the Windows
-servers fills a new one.
+**Stored inventory**: take a retired server out of `Inventory:Servers` or `Linux:Servers`.
+`search_inventory` then leaves it out, and the nightly sweep deletes what is stored of it a week after
+its last run, but nothing of Windows servers in a night that reached none of them. When one of the
+lists becomes empty there is no such sweep for it any more, and its rows stay until you delete them.
+The entries in Qdrant stay too, but `search_inventory` leaves them out. To remove them, delete the
+collection (`aiops-inventory`): the next sweep of the other list fills a new one.
 
 ```powershell
-sqlcmd -S <sql-server> -E -d AiOpsInventory -Q 'DELETE FROM dbo.LinuxInventory'
+sqlcmd -S <sql-server> -E -d AiOpsInventory -Q 'DELETE FROM dbo.LinuxInventory'     # when Linux:Servers is empty
+sqlcmd -S <sql-server> -E -d AiOpsInventory -Q 'DELETE FROM dbo.ServerInventory'    # when Inventory:Servers is empty
 ```
 
 **Zabbix, Grafana**: revoke the API token there and delete the read-only account.
@@ -485,11 +487,12 @@ changed, find out why before you replace it. *Permission denied* → the key was
 there, or `--from` names another address than the one the MCP host connects from. On the server:
 `journalctl -u sshd` (`-u ssh` on Debian and Ubuntu) and `journalctl -t aiops-reader`.
 
-**`search_inventory` does not find a Linux server or one of its packages.** The nightly sweep fills
+**`search_inventory` does not find a server or something installed on it.** The nightly sweep fills
 the inventory, so a new server appears after the next run. Search for the name in double quotes: the
 `notes` of the answer then name up to ten servers without a snapshot, with an incomplete one, and
-with one older than two days. The reason is in the newest file in `C:\AiOpsMcp\logs`: look for
-*Linux sweep* and *Inventory of <server> is incomplete*.
+with one older than two days. (Without `Linux:Servers`, `search_inventory` knows neither quotes nor
+`notes`.) The reason is in the newest file in `C:\AiOpsMcp\logs`: look for *Inventory sweep*, *Linux
+sweep* and *Inventory of <server> is incomplete*.
 
 **Zabbix answers "Not authorized" although the token is right.** Apache may drop the
 `Authorization` header: set `CGIPassAuth On`. Behind an nginx proxy:
@@ -638,7 +641,7 @@ separate switch for it.
 - An unreachable server keeps its row. A section that could not be read keeps the rows of the last
   good run, with their date and the reason. An incomplete list replaces a complete one only when
   that is more than seven days old.
-- A server that is no longer in `Linux:Servers` is removed by the next sweep.
+- What is stored of a server that is no longer in `Linux:Servers` is deleted a week after its last run.
 
 `search_inventory` then searches Windows and Linux servers together. A name in double quotes, such as
 `"openssl 1.1.1"` or `"port 8443"`, is looked up literally in the stored packages, services and

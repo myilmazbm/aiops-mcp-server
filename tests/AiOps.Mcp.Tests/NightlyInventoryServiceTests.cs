@@ -5,6 +5,7 @@ using AiOps.Mcp.Remoting;
 using AiOps.Mcp.Tools.Linux;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using NSubstitute;
@@ -77,6 +78,7 @@ public class NightlyInventoryServiceTests
         Substitute.For<AiOps.Mcp.Inventory.Search.IInventoryIndexer>();
     private readonly ILinuxExecutor _linuxExecutor = Substitute.For<ILinuxExecutor>();
     private readonly ILinuxInventoryRepository _linuxRepository = Substitute.For<ILinuxInventoryRepository>();
+    private readonly LogCapture _log = new();
 
     private NightlyInventoryService CreateService(params string[] servers) => CreateService(servers, []);
 
@@ -94,7 +96,7 @@ public class NightlyInventoryServiceTests
                 Options.Create(new LinuxOptions { Servers = linuxServers, KnownHostsFile = "known_hosts" }), NullLogger<LinuxInventorySweep>.Instance),
             Options.Create(new InventoryOptions { SqlConnectionString = sql, Servers = servers }),
             Options.Create(new RemotingOptions()),
-            NullLogger<NightlyInventoryService>.Instance);
+            _log.CreateLogger<NightlyInventoryService>());
     }
 
     private void SetupExecutor(Func<string, ServerCallResult> perServer)
@@ -114,9 +116,11 @@ public class NightlyInventoryServiceTests
         await CreateService("srv1", "srv2").SweepOnceAsync(CancellationToken.None);
 
         await _repository.Received(1).UpsertAsync(
-            Arg.Is<InventorySnapshot>(s => s.Server == "srv1" && s.Services != null), Arg.Any<CancellationToken>());
+            Arg.Is<WindowsSnapshot>(s => s.Inventory.Server == "srv1" && s.Inventory.Services != null), Arg.Any<CancellationToken>());
         await _repository.Received(1).UpsertAsync(
-            Arg.Is<InventorySnapshot>(s => s.Server == "srv2"), Arg.Any<CancellationToken>());
+            Arg.Is<WindowsSnapshot>(s => s.Inventory.Server == "srv2"), Arg.Any<CancellationToken>());
+        // The stored row is only needed to fill a gap.
+        await _repository.DidNotReceiveWithAnyArgs().FindAsync(default!, default);
     }
 
     [Fact]
@@ -129,29 +133,145 @@ public class NightlyInventoryServiceTests
         await CreateService("srv1", "dead").SweepOnceAsync(CancellationToken.None);
 
         await _repository.DidNotReceive().UpsertAsync(
-            Arg.Is<InventorySnapshot>(s => s.Server == "dead"), Arg.Any<CancellationToken>());
+            Arg.Is<WindowsSnapshot>(s => s.Inventory.Server == "dead"), Arg.Any<CancellationToken>());
         await _repository.Received(1).UpsertAsync(
-            Arg.Is<InventorySnapshot>(s => s.Server == "srv1"), Arg.Any<CancellationToken>());
+            Arg.Is<WindowsSnapshot>(s => s.Inventory.Server == "srv1"), Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>One answer for one command, another for the rest.</summary>
+    private void SetupExecutor(string command, ServerCallResult answer, ServerCallResult others)
+        => _executor.InvokeAsync(Arg.Any<string>(), Arg.Any<RemoteCommand>(), Arg.Any<CancellationToken>())
+            .Returns(call => call.Arg<RemoteCommand>().CommandName == command ? answer : others);
+
+    private static readonly ServerCallResult Answered = new() { Server = "srv1", Status = ServerCallStatus.Ok };
+    private static readonly ServerCallResult Gone = new() { Server = "srv1", Status = ServerCallStatus.Unreachable, Error = "No session within 15 s" };
+    private static readonly ServerCallResult Late = new() { Server = "srv1", Status = ServerCallStatus.Unreachable, TimedOut = true, Error = "No response within 30 s" };
+    private static readonly ServerCallResult Failed = new() { Server = "srv1", Status = ServerCallStatus.Error, Error = "Access denied" };
+
+    public static TheoryData<bool> LateOrFailed => [true, false];
+
+    [Theory]
+    [MemberData(nameof(LateOrFailed))]
+    public async Task A_section_that_could_not_be_read_is_filled_from_the_stored_row_for_both_stores(bool late)
+    {
+        var yesterday = DateTimeOffset.UtcNow.AddDays(-1);
+        _repository.FindAsync("srv1", Arg.Any<CancellationToken>()).Returns(new WindowsSnapshot(
+            new InventorySnapshot { Server = "srv1", CollectedAt = yesterday, Hotfix = [new HotfixDto { Id = "KB1" }], Services = [new ServiceDto { Name = "old" }] },
+            new Dictionary<string, SectionNote>()));
+        SetupExecutor(FleetCommands.GetHotFix, late ? Late : Failed, Answered);
+        WindowsSnapshot? stored = null;
+        await _repository.UpsertAsync(Arg.Do<WindowsSnapshot>(s => stored = s), Arg.Any<CancellationToken>());
+
+        await CreateService("srv1").SweepOnceAsync(CancellationToken.None);
+
+        Assert.Equal("KB1", Assert.Single(stored!.Inventory.Hotfix!).Id);
+        Assert.Empty(stored.Inventory.Services!);
+        var problem = late ? Late.Error! : Failed.Error!;
+        Assert.Equal(new SectionNote(problem, yesterday, Incomplete: false), Assert.Single(stored.Notes).Value);
+        // The vector would otherwise forget what the row still has.
+        await _indexer.Received(1).IndexAsync(stored, Arg.Any<CancellationToken>());
+        Assert.Contains($"Inventory of srv1 is incomplete: hotfix: {problem}", _log.Lines);
+        Assert.Contains(_log.Lines, l => l.Contains("1 stored (1 incomplete), 0 unreachable, 0 failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task What_a_server_told_before_it_went_away_is_stored_and_the_rest_is_kept()
+    {
+        var yesterday = DateTimeOffset.UtcNow.AddDays(-1);
+        _repository.FindAsync("srv1", Arg.Any<CancellationToken>()).Returns(new WindowsSnapshot(
+            new InventorySnapshot { Server = "srv1", CollectedAt = yesterday, Services = [new ServiceDto { Name = "old" }], Tasks = [new ScheduledTaskDto { Name = "Backup" }] },
+            new Dictionary<string, SectionNote>()));
+        SetupExecutor(FleetCommands.GetService, Answered, Gone);
+        WindowsSnapshot? stored = null;
+        await _repository.UpsertAsync(Arg.Do<WindowsSnapshot>(s => stored = s), Arg.Any<CancellationToken>());
+
+        await CreateService("srv1").SweepOnceAsync(CancellationToken.None);
+
+        Assert.Empty(stored!.Inventory.Services!);
+        Assert.Equal("Backup", Assert.Single(stored.Inventory.Tasks!).Name);
+        Assert.Equal(new SectionNote(Gone.Error!, yesterday, Incomplete: false), stored.Notes["tasks"]);
+        // The sections that were not asked for any more are missing as well.
+        Assert.Equal(InventoryCollector.AllSections.Except(["services"]).Order(), stored.Notes.Keys.Order());
+        Assert.Contains(_log.Lines, l => l.Contains("1 stored (1 incomplete), 0 unreachable, 0 failed", StringComparison.Ordinal));
     }
 
     [Theory]
-    [InlineData("goes away after the first section", FleetCommands.GetService, ServerCallStatus.Ok, false)]
-    [InlineData("answers nothing in time", FleetCommands.GetService, ServerCallStatus.Unreachable, true)]
-    [InlineData("answers one section too late", FleetCommands.GetHotFix, ServerCallStatus.Unreachable, true, ServerCallStatus.Ok)]
-    [InlineData("answers one section too late and fails the others", FleetCommands.GetService, ServerCallStatus.Unreachable, true, ServerCallStatus.Error)]
-    public async Task A_server_that_does_not_answer_everything_keeps_what_is_stored_and_indexed(
-        string what, string command, ServerCallStatus status, bool timedOut, ServerCallStatus others = ServerCallStatus.Unreachable)
+    [InlineData("does not answer at all", "0 stored (0 incomplete), 1 unreachable, 0 failed")]
+    [InlineData("answers nothing in time", "0 stored (0 incomplete), 0 unreachable, 1 failed")]
+    [InlineData("answers one section too late and fails the others", "0 stored (0 incomplete), 0 unreachable, 1 failed")]
+    [InlineData("fails everything", "0 stored (0 incomplete), 0 unreachable, 1 failed")]
+    public async Task A_server_without_an_inventory_keeps_its_row_and_vector(string what, string summary)
     {
-        _ = what;
-        _executor.InvokeAsync(Arg.Any<string>(), Arg.Any<RemoteCommand>(), Arg.Any<CancellationToken>())
-            .Returns(call => call.Arg<RemoteCommand>().CommandName == command
-                ? new ServerCallResult { Server = "srv1", Status = status, TimedOut = timedOut }
-                : new ServerCallResult { Server = "srv1", Status = others, TimedOut = timedOut && others == ServerCallStatus.Unreachable });
+        var (first, others) = what switch
+        {
+            "does not answer at all" => (Gone, Gone),
+            "answers nothing in time" => (Late, Late),
+            "fails everything" => (Failed, Failed),
+            _ => (Late, Failed),
+        };
+        SetupExecutor(FleetCommands.GetService, first, others);
+        // When no server can be read, the list may be wrong, so the other one is not removed either.
+        _repository.ListServersAsync(default, default).ReturnsForAnyArgs(["srv1", "retired"]);
+
+        await CreateService("srv1").SweepOnceAsync(CancellationToken.None);
+
+        await _repository.DidNotReceiveWithAnyArgs().DeleteAsync(default!, default, default!, default);
+        Assert.Contains(_log.Lines, l => l.Contains(summary, StringComparison.Ordinal));
+        // The documentation names the first words.
+        Assert.Contains(_log.Lines, l => l.StartsWith("Inventory sweep", StringComparison.Ordinal)
+            && l.Contains("srv1", StringComparison.Ordinal) && l.Contains(others.Error!, StringComparison.Ordinal));
+
+        await _repository.DidNotReceiveWithAnyArgs().UpsertAsync(default!, default);
+        await _indexer.DidNotReceiveWithAnyArgs().IndexAsync(default(WindowsSnapshot)!, default);
+    }
+
+    [Fact]
+    public async Task A_row_that_cannot_be_read_is_not_overwritten()
+    {
+        SetupExecutor(FleetCommands.GetHotFix, Failed, Answered);
+        _repository.FindAsync("srv1", Arg.Any<CancellationToken>()).Returns<WindowsSnapshot?>(_ => throw new InvalidOperationException("sql down"));
 
         await CreateService("srv1").SweepOnceAsync(CancellationToken.None);
 
         await _repository.DidNotReceiveWithAnyArgs().UpsertAsync(default!, default);
-        await _indexer.DidNotReceiveWithAnyArgs().IndexAsync(default(InventorySnapshot)!, default);
+        Assert.Contains(_log.Lines, l => l.Contains("0 stored (0 incomplete), 0 unreachable, 1 failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_server_that_is_no_longer_configured_is_removed_with_its_vector()
+    {
+        SetupExecutor(server => server == "dead" ? Gone : Answered);
+        var before = DateTimeOffset.MaxValue;
+        _repository.ListServersAsync(Arg.Do<DateTimeOffset>(b => before = b), Arg.Any<CancellationToken>()).Returns(["SRV1", "dead", "retired", "elsewhere"]);
+        // The other one was reached by another MCP host after the list was read.
+        _repository.DeleteAsync("retired", Arg.Any<DateTimeOffset>(), Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>()).Returns(async call =>
+        {
+            await call.Arg<Func<CancellationToken, Task>>()(default);
+            return true;
+        });
+
+        await CreateService("srv1", "dead").SweepOnceAsync(CancellationToken.None);
+
+        // Only what no run has refreshed for a week: a mistake in the list can still be corrected.
+        Assert.InRange(DateTimeOffset.UtcNow - before, TimeSpan.FromDays(7), TimeSpan.FromDays(7.1));
+
+        await _indexer.Received(1).RemoveAsync("retired", null, Arg.Any<CancellationToken>());
+        await _indexer.ReceivedWithAnyArgs(1).RemoveAsync(default!, default, default);
+        await _repository.Received(1).DeleteAsync("elsewhere", before, Arg.Any<Func<CancellationToken, Task>>(), Arg.Any<CancellationToken>());
+        await _repository.ReceivedWithAnyArgs(2).DeleteAsync(default!, default, default!, default);
+        Assert.Contains("Removed retired from the inventory: it is no longer in Inventory:Servers", _log.Lines);
+        Assert.Contains(_log.Lines, l => l.Contains("1 unreachable, 0 failed, 1 removed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Without_configured_windows_servers_nothing_is_removed()
+    {
+        _linuxExecutor.InvokeAsync(Arg.Any<string>(), Arg.Any<LinuxRequest>(), Arg.Any<CancellationToken>())
+            .Returns(new LinuxCallResult { Server = "lnx01", Status = ServerCallStatus.Unreachable });
+
+        await CreateService([], ["lnx01"]).RunConfiguredAsync(CancellationToken.None);
+
+        Assert.Empty(_repository.ReceivedCalls());
     }
 
     [Fact]
@@ -173,13 +293,13 @@ public class NightlyInventoryServiceTests
     public async Task One_servers_sql_failure_does_not_abort_the_sweep()
     {
         SetupExecutor(_ => new ServerCallResult { Server = "x", Status = ServerCallStatus.Ok });
-        _repository.UpsertAsync(Arg.Is<InventorySnapshot>(s => s.Server == "srv1"), Arg.Any<CancellationToken>())
+        _repository.UpsertAsync(Arg.Is<WindowsSnapshot>(s => s.Inventory.Server == "srv1"), Arg.Any<CancellationToken>())
             .Returns<Task>(_ => throw new InvalidOperationException("sql down"));
 
         await CreateService("srv1", "srv2").SweepOnceAsync(CancellationToken.None);
 
         await _repository.Received(1).UpsertAsync(
-            Arg.Is<InventorySnapshot>(s => s.Server == "srv2"), Arg.Any<CancellationToken>());
+            Arg.Is<WindowsSnapshot>(s => s.Inventory.Server == "srv2"), Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -192,22 +312,22 @@ public class NightlyInventoryServiceTests
         await CreateService("srv1", "dead").SweepOnceAsync(CancellationToken.None);
 
         await _indexer.Received(1).IndexAsync(
-            Arg.Is<InventorySnapshot>(s => s.Server == "srv1"), Arg.Any<CancellationToken>());
+            Arg.Is<WindowsSnapshot>(s => s.Inventory.Server == "srv1"), Arg.Any<CancellationToken>());
         await _indexer.DidNotReceive().IndexAsync(
-            Arg.Is<InventorySnapshot>(s => s.Server == "dead"), Arg.Any<CancellationToken>());
+            Arg.Is<WindowsSnapshot>(s => s.Inventory.Server == "dead"), Arg.Any<CancellationToken>());
     }
 
     [Fact]
     public async Task Indexing_failure_is_tolerated_after_the_sql_snapshot_is_saved()
     {
         SetupExecutor(_ => new ServerCallResult { Server = "x", Status = ServerCallStatus.Ok });
-        _indexer.IndexAsync(Arg.Any<InventorySnapshot>(), Arg.Any<CancellationToken>())
+        _indexer.IndexAsync(Arg.Any<WindowsSnapshot>(), Arg.Any<CancellationToken>())
             .Returns<Task>(_ => throw new InvalidOperationException("qdrant down"));
 
         // Must not throw: the vector index is a secondary store.
         await CreateService("srv1", "srv2").SweepOnceAsync(CancellationToken.None);
 
-        await _repository.Received(2).UpsertAsync(Arg.Any<InventorySnapshot>(), Arg.Any<CancellationToken>());
+        await _repository.Received(2).UpsertAsync(Arg.Any<WindowsSnapshot>(), Arg.Any<CancellationToken>());
     }
 
     // --- Windows and Linux together ---

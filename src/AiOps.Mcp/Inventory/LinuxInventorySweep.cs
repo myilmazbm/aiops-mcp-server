@@ -1,3 +1,4 @@
+using AiOps.Mcp.Inventory.Search;
 using AiOps.Mcp.Remoting;
 using AiOps.Mcp.Tools.Linux;
 using Microsoft.Extensions.Options;
@@ -8,7 +9,7 @@ namespace AiOps.Mcp.Inventory;
 public sealed class LinuxInventorySweep(
     ILinuxExecutor executor,
     ILinuxInventoryRepository repository,
-    Search.IInventoryIndexer indexer,
+    IInventoryIndexer indexer,
     IOptions<LinuxOptions> options,
     ILogger<LinuxInventorySweep> logger)
 {
@@ -37,7 +38,8 @@ public sealed class LinuxInventorySweep(
 
         var outcomes = await FanOut.RunAsync(
             servers, _options.MaxConcurrency, server => SweepAsync(server, cancellationToken), cancellationToken).ConfigureAwait(false);
-        var removed = await RemoveAllExceptAsync(servers, cancellationToken).ConfigureAwait(false);
+        var removed = await RetiredServers.RemoveAsync(
+            repository, indexer, InventoryPlatform.Linux, servers, "Linux:Servers", logger, cancellationToken).ConfigureAwait(false);
 
         int Count(Outcome outcome) => outcomes.Count(o => o == outcome);
         logger.LogInformation(
@@ -65,7 +67,7 @@ public sealed class LinuxInventorySweep(
 
             var snapshot = LinuxSnapshot.From(
                 LinuxInventoryParser.Parse(server, answer, LinuxInventoryParser.Sections, LinuxSnapshot.MaxRows), DateTimeOffset.UtcNow);
-            var problems = string.Join("; ", snapshot.Notes.Select(n => $"{n.Key}: {n.Value.Problem}"));
+            var problems = SectionNote.Describe(snapshot.Notes);
             if (snapshot.Sections.Count == 0)
             {
                 logger.LogError("Linux sweep failed for server {Server}, no section could be read: {Problems}", server, problems);
@@ -100,39 +102,5 @@ public sealed class LinuxInventorySweep(
         {
             logger.LogWarning(ex, "Semantic indexing failed for {Server}", snapshot.Server);
         }
-    }
-
-    /// <summary>Forgets servers that are no longer configured. An unreachable one still is.</summary>
-    private async Task<int> RemoveAllExceptAsync(IReadOnlyList<string> configured, CancellationToken cancellationToken)
-    {
-        IReadOnlyList<string> stored;
-        try
-        {
-            stored = await repository.ListServersAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-        {
-            logger.LogError(ex, "Linux servers that are no longer configured could not be removed from the inventory");
-            return 0;
-        }
-
-        var removed = 0;
-        foreach (var server in stored.Except(configured, StringComparer.OrdinalIgnoreCase))
-        {
-            try
-            {
-                // The vector first: while the row exists, the next run tries again.
-                await indexer.RemoveLinuxAsync(server, cancellationToken).ConfigureAwait(false);
-                await repository.DeleteAsync(server, cancellationToken).ConfigureAwait(false);
-                removed++;
-                logger.LogInformation("Removed {Server} from the inventory: it is no longer in Linux:Servers", server);
-            }
-            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-            {
-                logger.LogError(ex, "Server {Server} could not be removed from the inventory", server);
-            }
-        }
-
-        return removed;
     }
 }
