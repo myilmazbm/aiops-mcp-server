@@ -72,37 +72,4 @@ public class DeploymentPolicyTests
 
         throw new DirectoryNotFoundException($"Could not locate {relativePath} walking up from {AppContext.BaseDirectory}");
     }
-
-    [Fact]
-    public void The_sccm_detection_hash_matches_the_role_capability_it_guards()
-    {
-        // Detect-AIOpsReader.ps1 carries the expected SHA256 of AIOpsReader.psrc so the SCCM
-        // baseline redeploys the role when its content changes — the security boundary must be
-        // able to move across 500 servers. A stale constant is invisible until it is deployed:
-        // every server then reports NonCompliant on every evaluation cycle forever.
-        var psrc = LocateRepoFile(@"deploy\jea\AIOpsReader.psrc");
-        var detect = File.ReadAllText(LocateRepoFile(@"deploy\sccm\Detect-AIOpsReader.ps1"));
-
-        var actual = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(psrc)));
-        var embedded = System.Text.RegularExpressions.Regex.Matches(detect, "[0-9A-Fa-f]{64}")
-            .Select(m => m.Value)
-            .ToList();
-
-        Assert.NotEmpty(embedded);
-        Assert.All(embedded, hash => Assert.Equal(actual, hash, ignoreCase: true));
-    }
-
-    private static string LocateRepoFile(string relativePath)
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir is not null)
-        {
-            var candidate = Path.Combine(dir.FullName, relativePath);
-            if (File.Exists(candidate))
-                return candidate;
-            dir = dir.Parent;
-        }
-
-        throw new FileNotFoundException($"Could not locate {relativePath} walking up from {AppContext.BaseDirectory}");
-    }
 }

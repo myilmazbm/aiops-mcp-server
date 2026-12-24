@@ -274,17 +274,41 @@ either rollout option.
 **Do not edit `AIOpsReader.psrc` per environment** — only the principal differs, and it is a
 parameter. Any change to the role's cmdlet or parameter lists is a security decision.
 
-**The baseline compares file content, not just existence.** `Detect-AIOpsReader.ps1` embeds
-the SHA256 of `AIOpsReader.psrc` and reports NonCompliant when the deployed file differs, so
-a changed role capability redeploys. Whenever `AIOpsReader.psrc` changes, in the same commit:
+**The baseline compares content, not just existence.** `Detect-AIOpsReader.ps1` embeds the
+SHA256 of the three files in `deploy/jea` and reports NonCompliant when a server has another
+version of one of them, so a change of any of them redeploys:
+
+| File | What is compared on the server |
+|---|---|
+| `AIOpsReader.psrc` | the deployed copy below `Program Files\WindowsPowerShell\Modules\AIOpsJea` |
+| `AIOpsReader.pssc` | the file WinRM uses for the registered endpoint. One that was registered by hand or edited afterwards is noticed too |
+| `Register-AIOpsReader.ps1` | the stamp `AIOpsReader.registered` in the module folder, which the script leaves as its last step |
+
+Whenever one of them changes, in the same commit:
 
 ```powershell
-(Get-FileHash deploy\jea\AIOpsReader.psrc -Algorithm SHA256).Hash    # -> $expectedPsrcHash in Detect-AIOpsReader.ps1
+Get-FileHash deploy\jea\AIOpsReader.ps*, deploy\jea\Register-AIOpsReader.ps1 | Format-List Path, Hash    # -> $expected...Hash in Detect-AIOpsReader.ps1
 ```
 
-then copy the new `.psrc` to the content source and paste the new discovery script into the
-Configuration Item. A unit test fails the build while the two disagree. Servers set up with
-`Install-JeaEndpoint.ps1` are re-pushed by running it again.
+A unit test fails the build while they disagree. Then copy all three files to the content
+source, and only after that paste the new discovery script into the Configuration Item. In the
+other order, servers register the old files again, stay NonCompliant and restart WinRM at every
+evaluation. Servers set up with `Install-JeaEndpoint.ps1` are re-pushed by running it again; it
+always registers the files next to it.
+
+**Every redeployment restarts WinRM on the server.** That includes the first one after an update
+from a version whose baseline compared only `AIOpsReader.psrc`: the servers have no stamp yet, so
+each of them becomes NonCompliant once and is registered again. Deploy the new baseline to a pilot
+collection first, check that it is Compliant after the second evaluation, and give the rest a
+maintenance window.
+
+**The principal is not compared**, because the discovery script does not know it. After changing
+`$principal` in the remediation script, delete the stamp on the servers; the next evaluation then
+registers them for the new principal:
+
+```powershell
+Remove-Item "$env:ProgramFiles\WindowsPowerShell\Modules\AIOpsJea\AIOpsReader.registered"
+```
 
 **Staging.** Both rollout options stage the three files in `C:\ProgramData\AIOps\Deploy` and
 run the register script from there with administrative rights. That directory and its parent
@@ -468,9 +492,9 @@ unreachable"* → the share or NTFS ACL does not grant read to the computer acco
 exists and is owned by …"* → `C:\ProgramData\AIOps` or its `Deploy` subfolder was created by
 someone other than SYSTEM/Administrators — inspect it, then remove it or reset its owner as
 the message says. Remediation succeeds but the server is NonCompliant again at the next
-evaluation → the `.psrc` in the content source is not the one whose hash is embedded in the
-discovery script (§3). If scripts are blocked outright, check the PowerShell execution
-policy the configuration item runs under (Client Settings → Computer Agent).
+evaluation → a file in the content source is not the version whose hash is embedded in the
+discovery script: copy all three again (§3). If scripts are blocked outright, check the
+PowerShell execution policy the configuration item runs under (Client Settings → Computer Agent).
 
 **The build stops with `NU190x`.** `NU1901`–`NU1904` name a package version with a published
 vulnerability. They are warnings, except where the environment variable `CI` is `true`; how to

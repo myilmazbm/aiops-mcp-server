@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -116,21 +115,8 @@ public sealed class SecretFileTests : IDisposable
         // Written without the console's line wrapping, which would cut a message in two.
         var command = $"$t = ConvertTo-SecureString 'round-trip-sample' -AsPlainText -Force; "
             + $"try {{ & '{script}' -Path '{target}' -ServiceAccount '{account}' -Token $t }} catch {{ [Console]::Out.WriteLine($_.Exception.Message); exit 1 }}";
-        var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
-        {
-            RedirectStandardError = true,
-            RedirectStandardOutput = true,
-        };
-        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command })
-            start.ArgumentList.Add(argument);
-        // A PowerShell 7 parent exports its module path, which breaks 5.1's own modules.
-        start.Environment.Remove("PSModulePath");
-
-        using var process = Process.Start(start)!;
-        var stderr = process.StandardError.ReadToEndAsync();
-        var stdout = await process.StandardOutput.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        return (process.ExitCode, stdout + await stderr);
+        var (exitCode, output, errors) = await WindowsPowerShellProcess.RunAsync(command);
+        return (exitCode, output + errors);
     }
     private static string RepoRoot()
     {

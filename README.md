@@ -108,9 +108,11 @@ the tests that need a server are skipped.
 The MCP endpoint itself has no authentication by design, so reaching its port is equivalent
 to read access on every server it can reach. Restrict it at the network layer and set
 `Mcp:AllowedClientIps`. The alert webhooks on the same port have a list of their own,
-`Alerts:AllowedSourceIps`. Changing `deploy/jea/*.psrc` changes the security boundary: review
-such changes accordingly, and regenerate the hash in `deploy/sccm/Detect-AIOpsReader.ps1`
-(a unit test fails until you do). The same goes for `deploy/linux/aiops-reader`.
+`Alerts:AllowedSourceIps`. Changing `AIOpsReader.psrc`, `AIOpsReader.pssc` or
+`Register-AIOpsReader.ps1` in `deploy/jea` changes the security boundary: review such changes
+accordingly, and regenerate the hash in `deploy/sccm/Detect-AIOpsReader.ps1` (a unit test fails
+until you do). `deploy/jea/scom/*` and `deploy/linux/aiops-reader` need the same review, but no
+baseline distributes them: install them again by hand.
 
 A Grafana Viewer token can run any query on the data sources it sees, and a Zabbix token can
 do whatever its role allows. The tools restrict themselves; the tokens do not. Protect the
