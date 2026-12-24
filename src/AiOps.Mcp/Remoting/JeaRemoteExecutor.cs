@@ -61,8 +61,12 @@ public sealed class JeaRemoteExecutor(
             LogCall(server, command, stopwatch, result);
             return result;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        catch (Exception ex)
         {
+            // Whatever a cancelled command failed with, a stopped pipeline for example, is no
+            // result of the server.
+            cancellationToken.ThrowIfCancellationRequested();
+
             var result = Classify(server, ex);
             if (ex is OperationCanceledException)
             {

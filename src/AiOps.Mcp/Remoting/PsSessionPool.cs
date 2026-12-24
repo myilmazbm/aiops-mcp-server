@@ -34,7 +34,7 @@ public sealed class PsSessionPool(
     /// <summary>When to stop waiting for such a command and just close its session.</summary>
     private static readonly TimeSpan UnfinishedLimit = TimeSpan.FromHours(1);
 
-    private static readonly TimeSpan ShutdownGrace = TimeSpan.FromSeconds(2);
+    internal TimeSpan ShutdownGrace { get; init; } = TimeSpan.FromSeconds(2);
 
     private sealed class ServerSlot
     {

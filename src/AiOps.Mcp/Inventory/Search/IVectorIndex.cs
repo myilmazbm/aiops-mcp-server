@@ -153,10 +153,22 @@ public sealed class QdrantVectorIndex : IVectorIndex
         if (await _client.Value.CollectionExistsAsync(_options.QdrantCollection, cancellationToken).ConfigureAwait(false))
             return;
 
-        await _client.Value.CreateCollectionAsync(
-            _options.QdrantCollection,
-            new VectorParams { Size = (ulong)vectorSize, Distance = Distance.Cosine },
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _client.Value.CreateCollectionAsync(
+                _options.QdrantCollection,
+                new VectorParams { Size = (ulong)vectorSize, Distance = Distance.Cosine },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (RpcException ex) when (ex.StatusCode is StatusCode.AlreadyExists or StatusCode.InvalidArgument)
+        {
+            // Another MCP host may have been faster. The answer to that depends on the version of
+            // Qdrant, so ask again.
+            if (!await _client.Value.CollectionExistsAsync(_options.QdrantCollection, cancellationToken).ConfigureAwait(false))
+                throw;
+            return;
+        }
+
         _logger.LogInformation(
             "Created Qdrant collection {Collection} (dim {Dim}, cosine)", _options.QdrantCollection, vectorSize);
     }

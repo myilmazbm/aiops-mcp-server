@@ -134,30 +134,19 @@ public class NightlyInventoryServiceTests
             Arg.Is<InventorySnapshot>(s => s.Server == "srv1"), Arg.Any<CancellationToken>());
     }
 
-    [Fact]
-    public async Task A_server_with_one_slow_section_is_stored_without_it()
-    {
-        _executor.InvokeAsync(Arg.Any<string>(), Arg.Any<RemoteCommand>(), Arg.Any<CancellationToken>())
-            .Returns(call => call.Arg<RemoteCommand>().CommandName == FleetCommands.GetHotFix
-                ? new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Unreachable, TimedOut = true }
-                : new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Ok });
-
-        await CreateService("srv1").SweepOnceAsync(CancellationToken.None);
-
-        // The repository keeps the earlier rows of a section that is null.
-        await _repository.Received(1).UpsertAsync(
-            Arg.Is<InventorySnapshot>(s => s.Hotfix == null && s.Services != null && s.Tasks != null), Arg.Any<CancellationToken>());
-    }
-
     [Theory]
-    [InlineData(false)] // goes away after the first section
-    [InlineData(true)] // answers nothing in time
-    public async Task A_server_that_stops_answering_keeps_what_is_stored_and_indexed(bool slow)
+    [InlineData("goes away after the first section", FleetCommands.GetService, ServerCallStatus.Ok, false)]
+    [InlineData("answers nothing in time", FleetCommands.GetService, ServerCallStatus.Unreachable, true)]
+    [InlineData("answers one section too late", FleetCommands.GetHotFix, ServerCallStatus.Unreachable, true, ServerCallStatus.Ok)]
+    [InlineData("answers one section too late and fails the others", FleetCommands.GetService, ServerCallStatus.Unreachable, true, ServerCallStatus.Error)]
+    public async Task A_server_that_does_not_answer_everything_keeps_what_is_stored_and_indexed(
+        string what, string command, ServerCallStatus status, bool timedOut, ServerCallStatus others = ServerCallStatus.Unreachable)
     {
+        _ = what;
         _executor.InvokeAsync(Arg.Any<string>(), Arg.Any<RemoteCommand>(), Arg.Any<CancellationToken>())
-            .Returns(call => !slow && call.Arg<RemoteCommand>().CommandName == FleetCommands.GetService
-                ? new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Ok }
-                : new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Unreachable, TimedOut = slow });
+            .Returns(call => call.Arg<RemoteCommand>().CommandName == command
+                ? new ServerCallResult { Server = "srv1", Status = status, TimedOut = timedOut }
+                : new ServerCallResult { Server = "srv1", Status = others, TimedOut = timedOut && others == ServerCallStatus.Unreachable });
 
         await CreateService("srv1").SweepOnceAsync(CancellationToken.None);
 

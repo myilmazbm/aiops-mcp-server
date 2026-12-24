@@ -144,12 +144,12 @@ public sealed class NightlyInventoryService(
                         .ConfigureAwait(false);
 
                     // Never overwrite a good snapshot with an empty one from a dead server, nor with
-                    // the first sections of one that went away: the rows would keep the rest, but
-                    // under a new date, and the search vector would lose it.
-                    if (result.Outcomes.Any(o => o.Unreachable) || result.Outcomes.All(o => o.TimedOut))
+                    // one that lacks what was not answered in time: the rows would keep the old
+                    // section, but under a new date, and the search vector would lose it.
+                    if (result.Outcomes.FirstOrDefault(o => o.Unreachable || o.TimedOut) is { } missing)
                     {
                         Interlocked.Increment(ref skipped);
-                        logger.LogWarning("Sweep skipped unreachable server {Server}: {Error}", server, result.Outcomes[^1].Error);
+                        logger.LogWarning("Sweep skipped {Server}, no answer for {Section}: {Error}", server, missing.Section, missing.Error);
                         return null;
                     }
 
@@ -186,7 +186,7 @@ public sealed class NightlyInventoryService(
             cancellationToken).ConfigureAwait(false);
 
         logger.LogInformation(
-            "Inventory sweep finished: {Succeeded} upserted, {Skipped} unreachable, {Failed} failed",
+            "Inventory sweep finished: {Succeeded} upserted, {Skipped} without a full answer, {Failed} failed",
             succeeded, skipped, failed);
     }
 }

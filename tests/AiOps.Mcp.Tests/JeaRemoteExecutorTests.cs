@@ -193,6 +193,38 @@ public sealed class JeaRemoteExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task A_command_that_fails_because_it_was_cancelled_is_no_error_of_the_server()
+    {
+        using var stop = new CancellationTokenSource();
+        var command = new RemoteCommand("Get-Date", new CancelledAtStart(stop));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _executor.InvokeAsync("local1", command, stop.Token));
+
+        Assert.True(stop.IsCancellationRequested, "The command did not get as far as its parameters.");
+    }
+
+    /// <summary>
+    /// The caller cancels while the command starts, and it fails before anybody waits for it:
+    /// with PowerShell itself that is a matter of microseconds.
+    /// </summary>
+    private sealed class CancelledAtStart(CancellationTokenSource stop) : IReadOnlyDictionary<string, object?>
+    {
+        public IEnumerator<KeyValuePair<string, object?>> GetEnumerator()
+        {
+            stop.Cancel();
+            throw new System.Management.Automation.PipelineStoppedException();
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+        public bool ContainsKey(string key) => throw new NotSupportedException();
+        public bool TryGetValue(string key, out object? value) => throw new NotSupportedException();
+        public object? this[string key] => throw new NotSupportedException();
+        public IEnumerable<string> Keys => throw new NotSupportedException();
+        public IEnumerable<object?> Values => throw new NotSupportedException();
+        public int Count => 0;
+    }
+
+    [Fact]
     public async Task Piped_commands_run_as_a_single_pipeline()
     {
         var result = await _executor.InvokeAsync(
