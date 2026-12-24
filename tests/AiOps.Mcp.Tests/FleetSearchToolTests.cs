@@ -37,7 +37,7 @@ public class FleetSearchToolTests
     private void Similar(params VectorHit[] hits)
     {
         _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>()).Returns([new[] { 1f }]);
-        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), includeLinux: true, Arg.Any<CancellationToken>()).Returns(hits);
+        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), _windows, _linux, Arg.Any<CancellationToken>()).Returns(hits);
     }
 
     private static VectorHit Hit(string server, string? platform = null) => new(server, 0.5f, $"server: {server}", null, platform);
@@ -72,10 +72,11 @@ public class FleetSearchToolTests
     public async Task Without_quotes_similar_servers_fill_the_list()
     {
         _linux = ["lnx01", "lnx02", "web01"];
-        // Windows web01 is another server than Linux web01; "retired" has left the configuration.
-        Similar([Hit("LNX01", "linux"), Hit("retired", "linux"), Hit("web01"), Hit("web01", "linux"), .. Enumerable.Range(0, 10).Select(i => Hit($"s{i}"))]);
+        _windows = ["srv1", "WEB01", .. Enumerable.Range(0, 10).Select(i => $"s{i}")];
+        // Windows web01 is another server than Linux web01.
+        Similar([Hit("LNX01", "linux"), Hit("web01"), Hit("web01", "linux"), .. Enumerable.Range(0, 10).Select(i => Hit($"s{i}"))]);
 
-        var result = await Call("nginx", new FakeStoredInventory([.. Rows, FakeStoredInventory.Linux("web01")]));
+        var result = await Call("nginx", new FakeStoredInventory([.. Rows, FakeStoredInventory.Linux("web01"), .. _windows[1..].Select(s => FakeStoredInventory.Windows(s))]));
 
         Assert.Equal(["lnx01", "web01", "web01", "s0", "s1", "s2", "s3", "s4", "s5", "s6"], result.Results.Select(r => r.Server));
         Assert.Equal(["linux", "windows", "linux", "windows"], result.Results.Take(4).Select(r => r.Platform!));
@@ -86,8 +87,8 @@ public class FleetSearchToolTests
     [Fact]
     public async Task A_question_is_answered_by_similarity_and_explains_the_quotes()
     {
-        Similar(Hit("lnx01", "linux"));
         _linux = ["lnx01", "never"];
+        Similar(Hit("lnx01", "linux"));
         var stored = new FakeStoredInventory(Rows);
 
         var result = await Call("web servers with PHP", stored);
@@ -172,7 +173,7 @@ public class FleetSearchToolTests
         Assert.Equal("lnx02", Assert.Single(similar.Results).Server);
         Assert.Equal(["The stored inventory could not be read; see the log of the service."], similar.Notes!);
 
-        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>()).ThrowsAsync(new InvalidOperationException("qdrant down"));
+        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), Arg.Any<IReadOnlyCollection<string>>(), Arg.Any<IReadOnlyCollection<string>>(), Arg.Any<CancellationToken>()).ThrowsAsync(new InvalidOperationException("qdrant down"));
         var literal = await Call("nginx");
         Assert.Equal("lnx01", Assert.Single(literal.Results).Server);
         Assert.Equal(["The similarity search failed; see the log of the service."], literal.Notes!);
@@ -186,7 +187,7 @@ public class FleetSearchToolTests
     public async Task Before_the_first_sweep_there_is_no_data_rather_than_a_failure()
     {
         Similar();
-        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>()).Returns((IReadOnlyList<VectorHit>?)null);
+        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), Arg.Any<IReadOnlyCollection<string>>(), Arg.Any<IReadOnlyCollection<string>>(), Arg.Any<CancellationToken>()).Returns((IReadOnlyList<VectorHit>?)null);
 
         var result = await Call("nginx");
         Assert.Equal("lnx01", Assert.Single(result.Results).Server);

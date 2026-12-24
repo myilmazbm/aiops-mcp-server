@@ -17,7 +17,7 @@ public class InventorySchemaTests
 
     [Fact]
     public void Migrations_run_in_the_order_of_their_numbers()
-        => Assert.Equal(["0001_server_inventory.sql", "0002_linux_inventory.sql"], Scripts.Select(s => s[(s.IndexOf(".Scripts.", StringComparison.Ordinal) + 9)..]));
+        => Assert.Equal(["0001_server_inventory.sql", "0002_linux_inventory.sql", "0003_server_inventory_notes.sql"], Scripts.Select(s => s[(s.IndexOf(".Scripts.", StringComparison.Ordinal) + 9)..]));
 
     [Fact]
     public void The_linux_table_is_created_once_with_the_collation_of_the_database()
@@ -26,8 +26,26 @@ public class InventorySchemaTests
 
         Assert.StartsWith("IF NOT EXISTS", statements[0], StringComparison.Ordinal);
         Assert.DoesNotContain(statements, l => l.Contains("COLLATE", StringComparison.OrdinalIgnoreCase));
-        // DbUp replaces $name$ in scripts and fails for a name it does not know.
-        Assert.DoesNotContain(Read(Scripts[1]), c => c == '$');
+    }
+
+    [Fact]
+    public void No_script_has_a_character_that_DbUp_replaces()
+        // It takes $name$ for a variable and fails for a name it does not know.
+        => Assert.All(Scripts, s => Assert.DoesNotContain(Read(s), c => c == '$'));
+
+    [Fact]
+    public void Every_section_of_a_windows_server_is_stored_and_read()
+    {
+        Assert.Matches(@"ADD Notes varchar\(max\) NULL", Read(Scripts[2]));
+        foreach (var column in InventoryCollector.AllSections.Append("notes"))
+        {
+            Assert.Matches($@"(?i)\b{column}\s+= (ISNULL\(@{column},\s+target\.{column}\)|@{column})", SqlInventoryRepository.UpsertSql);
+            Assert.Contains($", @{column}", SqlInventoryRepository.UpsertSql, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // The reader takes the sections by position.
+        var selected = SqlInventoryRepository.FindSql.Split('\n')[0]["SELECT ".Length..].Trim().Split(", ");
+        Assert.Equal(["servername", "collectedatutc", "notes", .. InventoryCollector.AllSections], selected.Select(c => c.ToLowerInvariant()));
     }
 
     [Fact]

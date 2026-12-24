@@ -1,8 +1,11 @@
+using System.Management.Automation;
 using AiOps.Contracts;
 using AiOps.Mcp.Inventory;
 using AiOps.Mcp.Inventory.Search;
+using AiOps.Mcp.Remoting;
 using AiOps.Mcp.Tools.Linux;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -79,13 +82,15 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
             """);
     }
 
-    private static InventorySnapshot Snapshot(string server, string serviceName) => new()
+    private static WindowsSnapshot Snapshot(string server, string serviceName) => WithoutNotes(new()
     {
         Server = server,
         CollectedAt = DateTimeOffset.UtcNow,
         Services = [new ServiceDto { Name = serviceName, Status = "Running" }],
         Software = [new SoftwareDto { Name = "App", Version = "1.0" }],
-    };
+    });
+
+    private static WindowsSnapshot WithoutNotes(InventorySnapshot inventory) => new(inventory, new Dictionary<string, SectionNote>());
 
     private (int Rows, string? ServicesJson) ReadRow(string server)
     {
@@ -143,7 +148,7 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
 
         // Next sweep: Services failed to collect (null). The MERGE must keep yesterday's JSON.
         await repository.UpsertAsync(
-            new InventorySnapshot { Server = "SRV-KEEP", CollectedAt = DateTimeOffset.UtcNow, Software = [] },
+            WithoutNotes(new() { Server = "SRV-KEEP", CollectedAt = DateTimeOffset.UtcNow, Software = [] }),
             CancellationToken.None);
 
         var (rows, json) = ReadRow("SRV-KEEP");
@@ -152,7 +157,7 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
 
         // An empty-but-collected section ('[]') DOES overwrite.
         await repository.UpsertAsync(
-            new InventorySnapshot { Server = "SRV-KEEP", CollectedAt = DateTimeOffset.UtcNow, Services = [] },
+            WithoutNotes(new() { Server = "SRV-KEEP", CollectedAt = DateTimeOffset.UtcNow, Services = [] }),
             CancellationToken.None);
         (_, json) = ReadRow("SRV-KEEP");
         Assert.Equal("[]", json);
@@ -164,13 +169,83 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
         Skip.IfNot(Available.Value, "No SQL Server");
         var repository = CreateRepository();
 
-        await repository.UpsertAsync(
-            new InventorySnapshot { Server = "SRV-NULLS", CollectedAt = DateTimeOffset.UtcNow },
-            CancellationToken.None);
+        await repository.UpsertAsync(WithoutNotes(new() { Server = "SRV-NULLS", CollectedAt = DateTimeOffset.UtcNow }), CancellationToken.None);
 
         var (rows, json) = ReadRow("SRV-NULLS");
         Assert.Equal(1, rows);
         Assert.Null(json);
+    }
+
+    [SkippableFact]
+    public async Task Every_section_and_note_comes_back_as_it_was_stored()
+    {
+        Skip.IfNot(Available.Value, "No SQL Server");
+        var repository = CreateRepository();
+        var night = new DateTimeOffset(2026, 12, 20, 2, 0, 0, TimeSpan.FromHours(3));
+        var stored = new WindowsSnapshot(
+            new InventorySnapshot
+            {
+                Server = "SRV-ALL",
+                CollectedAt = night,
+                Services = [new ServiceDto { Name = "Spooler", DisplayName = "Yazdırma Biriktiricisi", Status = "Running", StartType = "Automatic" }],
+                Software = [new SoftwareDto { Name = "Notepad++", Version = "8.6", InstallDate = new DateOnly(2026, 1, 2) }],
+                Ports = [new ListeningPortDto { Port = 445, Address = "::", Pid = 4, ProcessName = "System" }],
+                Gpo = [new GpoDto { Name = "Default Domain Policy" }],
+                Hotfix = [new HotfixDto { Id = "KB1", InstalledOn = new DateOnly(2026, 12, 9) }],
+                Certs = [],
+                Tasks = null,
+            },
+            new Dictionary<string, SectionNote>
+            {
+                ["gpo"] = new("Erişim engellendi", night.AddDays(-1), Incomplete: false),
+                ["tasks"] = new("Invalid class", null, Incomplete: true),
+            });
+
+        Assert.Null(await repository.FindAsync("srv-all", CancellationToken.None));
+        await repository.UpsertAsync(stored, CancellationToken.None);
+        var found = (await repository.FindAsync("srv-all", CancellationToken.None))!;
+
+        Assert.Equal(System.Text.Json.JsonSerializer.Serialize(stored.Inventory with { CollectedAt = night.ToUniversalTime() }), System.Text.Json.JsonSerializer.Serialize(found.Inventory));
+        Assert.Equal(stored.Notes, found.Notes);
+
+        // The notes go when everything could be read again.
+        await repository.UpsertAsync(stored with { Notes = new Dictionary<string, SectionNote>() }, CancellationToken.None);
+        Assert.Empty((await repository.FindAsync("SRV-ALL", CancellationToken.None))!.Notes);
+
+        await repository.UpsertAsync(Snapshot("SRV-ALL2", "WinRM"), CancellationToken.None);
+        Assert.Equal(["SRV-ALL"], await repository.ListServersAsync(night.AddSeconds(1), CancellationToken.None));
+        Assert.Empty(await repository.ListServersAsync(night, CancellationToken.None));
+
+        // Reached in the meantime: nothing is deleted, here or elsewhere.
+        Assert.False(await repository.DeleteAsync("srv-all", night, _ => throw new InvalidOperationException("not to be called"), CancellationToken.None));
+        // The rest cannot be deleted: the row stays for the next run.
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => repository.DeleteAsync("srv-all", night.AddSeconds(1), _ => throw new InvalidOperationException("qdrant down"), CancellationToken.None));
+        Assert.Equal(2, (await repository.ListServersAsync(DateTimeOffset.MaxValue, CancellationToken.None)).Count);
+
+        // A run that reaches the server while it is being deleted waits, and stores it again.
+        Task? stores = null;
+        Assert.True(await repository.DeleteAsync("srv-all", night.AddSeconds(1), async _ =>
+        {
+            stores = repository.UpsertAsync(stored with { Inventory = stored.Inventory with { CollectedAt = night.AddDays(9) } }, CancellationToken.None);
+            await Task.Delay(500);
+            Assert.False(stores.IsCompleted);
+        }, CancellationToken.None));
+        await stores!;
+        Assert.Equal(night.AddDays(9), (await repository.FindAsync("SRV-ALL", CancellationToken.None))!.Inventory.CollectedAt);
+
+        Assert.True(await repository.DeleteAsync("srv-all", DateTimeOffset.MaxValue, _ => Task.CompletedTask, CancellationToken.None));
+        Assert.Equal(["SRV-ALL2"], await repository.ListServersAsync(DateTimeOffset.MaxValue, CancellationToken.None));
+    }
+
+    /// <summary>As if the last run had been that much earlier.</summary>
+    private async Task AgeAsync(string table, int days)
+    {
+        await using var connection = new SqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"UPDATE {table} SET CollectedAtUtc = DATEADD(day, -{days}, CollectedAtUtc);";
+        await command.ExecuteNonQueryAsync();
     }
 
     // --- Linux ---
@@ -212,13 +287,13 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
         Assert.Empty(stored!.Sections);
         Assert.Empty(stored.Notes);
 
-        Assert.Single(await repository.ListServersAsync(CancellationToken.None));
-        await repository.DeleteAsync("lnx01", CancellationToken.None);
-        Assert.Empty(await repository.ListServersAsync(CancellationToken.None));
+        Assert.Single(await repository.ListServersAsync(DateTimeOffset.MaxValue, CancellationToken.None));
+        Assert.True(await repository.DeleteAsync("lnx01", DateTimeOffset.MaxValue, _ => Task.CompletedTask, CancellationToken.None));
+        Assert.Empty(await repository.ListServersAsync(DateTimeOffset.MaxValue, CancellationToken.None));
     }
 
     [SkippableFact]
-    public async Task A_database_of_an_earlier_version_gets_the_linux_table_and_keeps_its_rows()
+    public async Task A_database_of_an_earlier_version_gets_what_is_new_and_keeps_its_rows()
     {
         Skip.IfNot(Available.Value, "No SQL Server");
         await CreateRepository().UpsertAsync(Snapshot("SRV-OLD", "WinRM"), CancellationToken.None);
@@ -226,13 +301,17 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
         {
             await connection.OpenAsync();
             await using var command = connection.CreateCommand();
-            command.CommandText = "DROP TABLE dbo.LinuxInventory; DELETE FROM dbo.SchemaVersions WHERE ScriptName LIKE N'%0002%';";
-            await command.ExecuteNonQueryAsync();
+            command.CommandText =
+                "DROP TABLE dbo.LinuxInventory; ALTER TABLE dbo.ServerInventory DROP COLUMN Notes; " +
+                "DELETE FROM dbo.SchemaVersions WHERE ScriptName LIKE N'%0002%' OR ScriptName LIKE N'%0003%';";
+            Assert.Equal(2, await command.ExecuteNonQueryAsync());
         }
 
         await new SqlLinuxInventoryRepository(CreateDatabase()).UpsertAsync(LinuxSnapshot("lnx01", DateTimeOffset.UtcNow), CancellationToken.None);
 
-        Assert.Equal(1, ReadRow("SRV-OLD").Rows);
+        var old = await CreateRepository().FindAsync("SRV-OLD", CancellationToken.None);
+        Assert.Equal("WinRM", Assert.Single(old!.Inventory.Services!).Name);
+        Assert.Empty(old.Notes);
     }
 
     [SkippableFact]
@@ -242,7 +321,9 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
         var database = CreateDatabase();
         var night = new DateTimeOffset(2026, 12, 20, 2, 0, 0, TimeSpan.Zero);
         // One name, two servers.
-        await new SqlInventoryRepository(database).UpsertAsync(Snapshot("web01", "WinRM") with { CollectedAt = night }, CancellationToken.None);
+        await new SqlInventoryRepository(database).UpsertAsync(
+            new WindowsSnapshot(Snapshot("web01", "WinRM").Inventory with { CollectedAt = night }, new Dictionary<string, SectionNote> { ["ports"] = new("Invalid class", null, true) }),
+            CancellationToken.None);
         await new SqlLinuxInventoryRepository(database).UpsertAsync(LinuxSnapshot("web01", night, "nginx 1"), CancellationToken.None);
 
         var rows = new List<StoredServer>();
@@ -254,16 +335,75 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
         Assert.Null(rows[0].Services);
         Assert.Contains("ss is not installed", rows[0].Notes);
         Assert.Contains("WinRM", rows[1].Services);
-        Assert.Null(rows[1].Notes);
+        Assert.Contains("Invalid class", rows[1].Notes);
     }
 
     // --- One night, from the answer of the role to the answer of the tool ---
 
-    private async Task<SearchInventoryResult> SearchAsync(InventoryDatabase database, string[] servers, string query)
+    private async Task<SearchInventoryResult> SearchAsync(InventoryDatabase database, string[] servers, string query, params string[] windows)
         => await FleetSearchTool.SearchInventory(
             null!, null!, new SqlStoredInventory(database), // no Qdrant: only the literal search
-            Options.Create(new InventoryOptions { SqlConnectionString = ConnectionString }),
+            Options.Create(new InventoryOptions { SqlConnectionString = ConnectionString, Servers = windows }),
             Options.Create(new LinuxOptions { Servers = servers }), NullLoggerFactory.Instance, query, CancellationToken.None);
+
+    /// <summary>Two programs and nothing else; the program list can be refused.</summary>
+    private sealed class FakeWindowsServer(bool refuseSoftware) : IRemoteExecutor
+    {
+        public Task<ServerCallResult> InvokeAsync(string server, RemoteCommand command, CancellationToken cancellationToken)
+        {
+            var software = command.CommandName.EndsWith("Get-ItemProperty", StringComparison.Ordinal) && !command.Parameters.ContainsKey("Name");
+            return Task.FromResult(software && refuseSoftware
+                ? new ServerCallResult { Server = server, Status = ServerCallStatus.Error, Error = "Requested registry access is not allowed." }
+                : new ServerCallResult
+                {
+                    Server = server,
+                    Status = ServerCallStatus.Ok,
+                    Output = software ? [PSObject.AsPSObject(new { DisplayName = "7-Zip", DisplayVersion = "24.8" }), PSObject.AsPSObject(new { DisplayName = "Notepad++", DisplayVersion = "8.6" })] : [],
+                });
+        }
+
+        public Task<IReadOnlyList<ServerCallResult>> InvokeManyAsync(IReadOnlyList<string> servers, RemoteCommand command, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+    }
+
+    [SkippableFact]
+    public async Task A_windows_night_is_stored_searched_and_forgotten()
+    {
+        Skip.IfNot(Available.Value, "No SQL Server");
+        var database = CreateDatabase();
+        var repository = new SqlInventoryRepository(database);
+        using var provider = new ServiceCollection().AddSingleton<IInventoryRepository>(repository).BuildServiceProvider();
+
+        async Task SweepAsync(string[] servers, bool refuseSoftware)
+        {
+            var linux = new LinuxInventorySweep(
+                null!, null!, new NoOpInventoryIndexer(), Options.Create(new LinuxOptions()), NullLogger<LinuxInventorySweep>.Instance);
+            using var night = new NightlyInventoryService(
+                new InventoryCollector(new FakeWindowsServer(refuseSoftware)), provider, new NoOpInventoryIndexer(), linux,
+                Options.Create(new InventoryOptions { SqlConnectionString = ConnectionString, Servers = servers }),
+                Options.Create(new RemotingOptions()), NullLogger<NightlyInventoryService>.Instance);
+            await night.SweepOnceAsync(CancellationToken.None);
+        }
+
+        string[] servers = ["srv1.contoso.local", "srv2.contoso.local"];
+        await SweepAsync(servers, refuseSoftware: false);
+        var first = (await SearchAsync(database, [], "\"notepad++\"", servers)).Results;
+        Assert.Equal(servers, first.Select(r => r.Server).Order());
+
+        // The next night the program list is refused, and the second server has left the configuration.
+        await AgeAsync("dbo.ServerInventory", days: 1);
+        await SweepAsync(["SRV1.contoso.local"], refuseSoftware: true);
+
+        var found = await SearchAsync(database, [], "\"notepad++\"", servers[0]);
+        Assert.Equal(first.Single(r => r.Server == servers[0]).CollectedAt!.Value.AddDays(-1), Assert.Single(found.Results).CollectedAt);
+        Assert.Contains(found.Notes!, n => n.StartsWith("Incomplete: srv1.contoso.local (software: rows of", StringComparison.Ordinal));
+        Assert.Equal(2, (await repository.ListServersAsync(DateTimeOffset.MaxValue, CancellationToken.None)).Count);
+
+        // A week after its last run it is forgotten.
+        await AgeAsync("dbo.ServerInventory", days: 7);
+        await SweepAsync(["SRV1.contoso.local"], refuseSoftware: false);
+        Assert.Equal(servers[0], Assert.Single(await repository.ListServersAsync(DateTimeOffset.MaxValue, CancellationToken.None)), ignoreCase: true);
+    }
 
     [SkippableFact]
     public async Task A_night_is_stored_searched_and_forgotten()
@@ -291,11 +431,12 @@ public sealed class SqlInventoryRepositoryTests : IDisposable
         Assert.Contains(found.Notes!, n => n.Contains("No stored inventory yet: lnx03.contoso.local", StringComparison.Ordinal));
         Assert.Equal(2, (await SearchAsync(database, servers, "\"port 22\"")).ServersWithMatches);
 
-        // The next night no server can list its packages and the first has left the configuration.
+        // Eight days later no server can list its packages and the first has left the configuration.
+        await AgeAsync("dbo.LinuxInventory", days: 8);
         await SweepAsync(servers[1..], s => FakeLinuxRole.Healthy(s));
         found = await SearchAsync(database, servers[1..], "\"openssl 3.2.2\"");
         Assert.Equal("lnx02.contoso.local", Assert.Single(found.Results).Server);
         Assert.Contains(found.Notes!, n => n.StartsWith("Incomplete: lnx02.contoso.local (software: rows of", StringComparison.Ordinal));
-        Assert.Equal(servers[1..], (await new SqlLinuxInventoryRepository(database).ListServersAsync(CancellationToken.None)).Order());
+        Assert.Equal(servers[1..], (await new SqlLinuxInventoryRepository(database).ListServersAsync(DateTimeOffset.MaxValue, CancellationToken.None)).Order());
     }
 }

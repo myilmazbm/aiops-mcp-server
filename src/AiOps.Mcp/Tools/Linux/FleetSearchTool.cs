@@ -86,10 +86,8 @@ public static class FleetSearchTool
         {
             try
             {
-                var hits = await SearchInventoryTool.SimilarAsync(embeddingClient, vectorIndex, query, includeLinux: true, cancellationToken).ConfigureAwait(false);
-                // Until the next run the index still has servers that left the configuration.
-                similar = hits?.Where(h => h.Platform != InventoryPlatform.Linux || linuxServers.Contains(h.Server, StringComparer.OrdinalIgnoreCase))
-                    .Select(h => SearchInventoryTool.ToHit(h) with { Platform = h.Platform ?? InventoryPlatform.Windows })
+                var hits = await SearchInventoryTool.SimilarAsync(embeddingClient, vectorIndex, query, options.Value.Servers, linuxServers, cancellationToken).ConfigureAwait(false);
+                similar = hits?.Select(h => SearchInventoryTool.ToHit(h) with { Platform = h.Platform ?? InventoryPlatform.Windows })
                     .Where(h => !results.Exists(r => r.Platform == h.Platform && string.Equals(r.Server, h.Server, StringComparison.OrdinalIgnoreCase)))
                     .Take(room).ToList();
                 if (similar is null)

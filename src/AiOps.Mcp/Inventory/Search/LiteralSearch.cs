@@ -86,7 +86,7 @@ internal static class LiteralSearch
         StoredServer row, LiteralQuery query, List<string> gaps)
     {
         var linux = row.Platform == InventoryPlatform.Linux;
-        var notes = SqlLinuxInventoryRepository.ReadNotes(row.Notes);
+        var notes = SectionNote.Read(row.Notes);
         var collectedAt = row.CollectedAt;
         var phrases = 0;
         var section = 1 << LiteralQuery.MaxPhrases;
@@ -124,8 +124,8 @@ internal static class LiteralSearch
                 gaps.Add($"{name}: missing");
             else if (note is not null)
                 gaps.Add($"{name}: {(note.KeptFrom is { } from ? $"rows of {Date(from)}" : "perhaps not all rows")}");
-            // The sweep for Windows cuts there and keeps no trace of it.
-            else if (!linux && rows.Count >= InventoryCollector.MaxRowsPerSection)
+            // The sweep for Windows cuts there and does not say so in a note.
+            if (!linux && rows?.Count >= InventoryCollector.MaxRowsPerSection)
                 gaps.Add($"{name}: only the first {InventoryCollector.MaxRowsPerSection} rows are stored");
 
             var kind = name == "software" ? name : name[..^1];

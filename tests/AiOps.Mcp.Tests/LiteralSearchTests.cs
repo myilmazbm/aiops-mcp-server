@@ -169,6 +169,42 @@ public class LiteralSearchTests
     }
 
     [Fact]
+    public async Task So_do_the_kept_rows_of_a_windows_server()
+    {
+        var kept = new DateTimeOffset(2026, 12, 19, 2, 0, 0, TimeSpan.Zero);
+        var row = FakeStoredInventory.Windows("srv1", new SoftwareDto { Name = "7-Zip" }) with
+        {
+            Ports = null,
+            Notes = SectionNote.Write(new Dictionary<string, SectionNote>
+            {
+                ["software"] = new("Access denied", kept, Incomplete: false),
+                ["ports"] = new("Invalid class", null, Incomplete: true),
+            }),
+        };
+
+        var result = await Run("7-zip", [], ["srv1"], row);
+
+        Assert.Equal(kept, result.Hits.Single().CollectedAt);
+        Assert.Equal(["srv1 (software: rows of 2026-12-19; ports: missing)"], result.Incomplete);
+    }
+
+    [Fact]
+    public async Task Kept_rows_that_had_been_cut_say_both()
+    {
+        var row = FakeStoredInventory.Windows("srv1", [.. Enumerable.Range(0, 500).Select(i => new SoftwareDto { Name = $"app{i}" })]) with
+        {
+            Notes = SectionNote.Write(new Dictionary<string, SectionNote>
+            {
+                ["software"] = new("Access denied", new DateTimeOffset(2026, 12, 19, 2, 0, 0, TimeSpan.Zero), Incomplete: true),
+            }),
+        };
+
+        var result = await Run("nginx", [], ["srv1"], row);
+
+        Assert.Equal(["srv1 (software: rows of 2026-12-19; software: only the first 500 rows are stored)"], result.Incomplete);
+    }
+
+    [Fact]
     public async Task Everything_that_makes_no_hit_doubtful_is_named()
     {
         var full = FakeStoredInventory.Windows("full", [.. Enumerable.Range(0, 500).Select(i => new SoftwareDto { Name = $"app{i}" })]);

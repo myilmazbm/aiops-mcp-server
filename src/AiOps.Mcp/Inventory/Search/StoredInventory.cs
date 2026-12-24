@@ -3,7 +3,6 @@ using System.Runtime.CompilerServices;
 namespace AiOps.Mcp.Inventory.Search;
 
 /// <summary>The sections of one stored snapshot that can be searched literally, as stored JSON.</summary>
-/// <param name="Notes">Always null for Windows, whose sweep keeps none.</param>
 public sealed record StoredServer(
     string Platform, string Server, DateTimeOffset CollectedAt, string? Services, string? Software, string? Ports, string? Notes);
 
@@ -25,7 +24,7 @@ public sealed class SqlStoredInventory(InventoryDatabase database) : IStoredInve
     private const string Sql =
         """
         SELECT 'linux', ServerName, CollectedAtUtc, Services, Software, Ports, Notes FROM dbo.LinuxInventory;
-        SELECT 'windows', ServerName, CollectedAtUtc, Services, Software, Ports, NULL FROM dbo.ServerInventory;
+        SELECT 'windows', ServerName, CollectedAtUtc, Services, Software, Ports, Notes FROM dbo.ServerInventory;
         """;
 
     public bool Configured => database.Configured;

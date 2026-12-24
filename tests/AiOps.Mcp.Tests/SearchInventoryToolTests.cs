@@ -17,11 +17,17 @@ public class SearchInventoryToolTests
     {
         EmbeddingEndpoint = "http://vllm:8000",
         QdrantEndpoint = "http://qdrant:6334",
+        Servers = ["sql01", "SQL02", "SRV1"],
     };
 
     private Task<AiOps.Contracts.SearchInventoryResult> Call(string query, InventoryOptions? options = null)
         => SearchInventoryTool.SearchInventory(
             _embedder, _index, Options.Create(options ?? Configured), NullLoggerFactory.Instance, query);
+
+    /// <summary>Only for a search of the configured Windows servers, and of no Linux servers.</summary>
+    private void SearchReturns(float[] vector, params VectorHit[]? hits)
+        => _index.SearchAsync(vector, SearchInventoryTool.ResultLimit, Configured.Servers,
+            Arg.Is<IReadOnlyCollection<string>>(linux => linux.Count == 0), Arg.Any<CancellationToken>()).Returns(hits);
 
     [Fact]
     public async Task Embeds_the_trimmed_query_and_returns_ranked_hits()
@@ -29,19 +35,16 @@ public class SearchInventoryToolTests
         var vector = new[] { 0.5f, 0.5f };
         _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>())
             .Returns([vector]);
-        _index.SearchAsync(vector, SearchInventoryTool.ResultLimit, Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns([
+        SearchReturns(vector,
                 new VectorHit("SQL01", 0.92f, "server: SQL01", new DateTimeOffset(2026, 7, 6, 2, 0, 0, TimeSpan.Zero)),
-                new VectorHit("SQL02", 0.87f, "server: SQL02", null),
-            ]);
+                new VectorHit("SQL02", 0.87f, "server: SQL02", null));
 
         var result = await Call("  sql server 2019 machines  ");
 
         await _embedder.Received(1).EmbedAsync(
             Arg.Is<IReadOnlyList<string>>(t => t.Count == 1 && t[0] == "sql server 2019 machines"),
             Arg.Any<CancellationToken>());
-        Assert.Equal(2, result.Results.Count);
-        Assert.Equal("SQL01", result.Results[0].Server);
+        Assert.Equal(["SQL01", "SQL02"], result.Results.Select(r => r.Server));
         Assert.Equal(0.92f, result.Results[0].Score);
         Assert.NotNull(result.Results[0].CollectedAt);
     }
@@ -49,10 +52,9 @@ public class SearchInventoryToolTests
     [Fact]
     public async Task Returned_summaries_are_truncated()
     {
-        _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>())
-            .Returns([new[] { 1f }]);
-        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns([new VectorHit("SRV1", 0.5f, new string('s', 5000), null)]);
+        float[] vector = [1f];
+        _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>()).Returns([vector]);
+        SearchReturns(vector, new VectorHit("SRV1", 0.5f, new string('s', 5000), null));
 
         var result = await Call("anything");
 
@@ -73,14 +75,15 @@ public class SearchInventoryToolTests
 
         Assert.Contains("EmbeddingEndpoint", ex.Message);
         await _embedder.DidNotReceiveWithAnyArgs().EmbedAsync(default!, default);
-        await _index.DidNotReceiveWithAnyArgs().SearchAsync(default!, default, default, default);
+        await _index.DidNotReceiveWithAnyArgs().SearchAsync(default!, default, default!, default!, default);
     }
 
     [Fact]
     public async Task Before_the_first_sweep_the_error_says_what_is_missing()
     {
-        _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>()).Returns([new[] { 1f }]);
-        _index.SearchAsync(Arg.Any<float[]>(), Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>()).Returns((IReadOnlyList<VectorHit>?)null);
+        float[] vector = [1f];
+        _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>()).Returns([vector]);
+        SearchReturns(vector, null);
 
         var ex = await Assert.ThrowsAsync<McpException>(() => Call("query"));
 
@@ -90,10 +93,9 @@ public class SearchInventoryToolTests
     [Fact]
     public async Task Without_linux_servers_the_answer_is_what_it_was()
     {
-        _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>()).Returns([new[] { 1f }]);
-        // Points of former Linux servers would take places among the ten if they were left out here.
-        _index.SearchAsync(Arg.Any<float[]>(), SearchInventoryTool.ResultLimit, includeLinux: false, Arg.Any<CancellationToken>())
-            .Returns([new VectorHit("SRV1", 0.5f, "server: SRV1", null)]);
+        float[] vector = [1f];
+        _embedder.EmbedAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Any<CancellationToken>()).Returns([vector]);
+        SearchReturns(vector, new VectorHit("SRV1", 0.5f, "server: SRV1", null));
 
         var json = System.Text.Json.JsonSerializer.Serialize(await Call("anything"), McpJsonUtilities.DefaultOptions);
 

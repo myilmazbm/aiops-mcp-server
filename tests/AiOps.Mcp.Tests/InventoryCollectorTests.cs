@@ -92,6 +92,7 @@ public class InventoryCollectorTests
         Assert.Equal(135, ports[0].Port); // sorted by port
         Assert.Equal("svchost", ports[0].ProcessName);
         Assert.Equal("System", ports[1].ProcessName);
+        Assert.Null(result.Outcomes.Single().Gap);
         Assert.Equal("Listen", _sentCommands.First(c => c.CommandName == FleetCommands.GetNetTcpConnection).Parameters["State"]);
     }
 
@@ -111,6 +112,8 @@ public class InventoryCollectorTests
         Assert.Equal(1234, port.Pid);
         Assert.Null(port.ProcessName); // name resolution is best-effort
         Assert.Null(result.Outcomes.Single().Error);
+        // The nightly sweep has names from an earlier run, and must not lose them for these rows.
+        Assert.Equal("no process names: denied", result.Outcomes.Single().Gap);
     }
 
     [Fact]

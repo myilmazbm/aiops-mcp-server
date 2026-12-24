@@ -37,9 +37,9 @@ public class EndToEndLabTests
         var repository = new SqlInventoryRepository(new InventoryDatabase(
             Options.Create(new InventoryOptions { SqlConnectionString = SqlConnection }),
             NullLogger<InventoryDatabase>.Instance));
-        await repository.UpsertAsync(result.Snapshot, CancellationToken.None);
+        await repository.UpsertAsync(WindowsSnapshot.From(result), CancellationToken.None);
         // Second upsert proves MERGE-update against the real schema (still one row).
-        await repository.UpsertAsync(result.Snapshot, CancellationToken.None);
+        await repository.UpsertAsync(WindowsSnapshot.From(result), CancellationToken.None);
 
         await using var connection = new SqlConnection(SqlConnection);
         await connection.OpenAsync();
