@@ -42,7 +42,8 @@ public static class GetInventoryTool
         var status =
             result.Outcomes.Any(o => o.Unreachable) ? "unreachable" :
             failed.Count == 0 ? "ok" :
-            failed.Count == result.Outcomes.Count ? "error" : "partial";
+            failed.Count < result.Outcomes.Count ? "partial" :
+            failed.Exists(o => o.TimedOut) ? "unreachable" : "error";
 
         var truncated = result.Outcomes.Where(o => o.Truncated).Select(o => o.Section).ToList();
 

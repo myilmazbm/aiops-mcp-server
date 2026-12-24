@@ -72,6 +72,22 @@ public class GetInventoryToolTests
         Assert.Equal("unreachable", result.Status);
     }
 
+    [Theory]
+    [InlineData("partial", "hotfix", "services")]
+    [InlineData("partial", "services", "hotfix")]
+    [InlineData("unreachable", "hotfix")]
+    public async Task A_slow_section_does_not_hide_what_the_others_returned(string expected, params string[] sections)
+    {
+        Respond(c => c.CommandName == FleetCommands.GetHotFix
+            ? new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Unreachable, TimedOut = true, Error = "No response within 30 s" }
+            : new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Ok });
+
+        var result = await Call(sections: sections);
+
+        Assert.Equal(expected, result.Status);
+        Assert.Equal("No response within 30 s", result.SectionErrors!["hotfix"]);
+    }
+
     [Fact]
     public async Task Truncated_sections_are_reported()
     {

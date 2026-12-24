@@ -16,6 +16,12 @@ public sealed class NightlyInventoryService(
     IOptions<RemotingOptions> remotingOptions,
     ILogger<NightlyInventoryService> logger) : BackgroundService
 {
+    /// <summary>
+    /// Everything a sweep waits for has a limit of its own. This is for the case that one of them
+    /// does not hold: a single endless wait would otherwise be the end of all later nights.
+    /// </summary>
+    private static readonly TimeSpan NightLimit = TimeSpan.FromHours(20);
+
     private readonly InventoryOptions _options = inventoryOptions.Value;
 
     internal bool Enabled
@@ -45,7 +51,7 @@ public sealed class NightlyInventoryService(
 
             try
             {
-                await RunConfiguredAsync(stoppingToken).ConfigureAwait(false);
+                await RunNightAsync(NightLimit, stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -78,6 +84,21 @@ public sealed class NightlyInventoryService(
     {
         var delay = NextRun(now, hourLocal) - now;
         return delay < TimeSpan.Zero ? TimeSpan.Zero : delay;
+    }
+
+    /// <summary>One run, which is left behind when it does not end.</summary>
+    internal async Task RunNightAsync(TimeSpan limit, CancellationToken stoppingToken)
+    {
+        using var night = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        night.CancelAfter(limit);
+        try
+        {
+            await RunConfiguredAsync(night.Token).WaitAsync(night.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+        {
+            logger.LogError("The inventory sweep did not end within {Limit} and was given up; the next night starts as planned", limit);
+        }
     }
 
     /// <summary>The Windows and the Linux part, whichever is configured. Neither can stop the other.</summary>
@@ -122,11 +143,13 @@ public sealed class NightlyInventoryService(
                     var result = await collector.CollectAsync(server, InventoryCollector.AllSections, cancellationToken)
                         .ConfigureAwait(false);
 
-                    // Never overwrite a good snapshot with an empty one from a dead server.
-                    if (result.Outcomes.Any(o => o.Unreachable))
+                    // Never overwrite a good snapshot with an empty one from a dead server, nor with
+                    // one that lacks what was not answered in time: the rows would keep the old
+                    // section, but under a new date, and the search vector would lose it.
+                    if (result.Outcomes.FirstOrDefault(o => o.Unreachable || o.TimedOut) is { } missing)
                     {
                         Interlocked.Increment(ref skipped);
-                        logger.LogWarning("Sweep skipped unreachable server {Server}", server);
+                        logger.LogWarning("Sweep skipped {Server}, no answer for {Section}: {Error}", server, missing.Section, missing.Error);
                         return null;
                     }
 
@@ -163,7 +186,7 @@ public sealed class NightlyInventoryService(
             cancellationToken).ConfigureAwait(false);
 
         logger.LogInformation(
-            "Inventory sweep finished: {Succeeded} upserted, {Skipped} unreachable, {Failed} failed",
+            "Inventory sweep finished: {Succeeded} upserted, {Skipped} without a full answer, {Failed} failed",
             succeeded, skipped, failed);
     }
 }

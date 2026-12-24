@@ -183,6 +183,23 @@ public class InventoryCollectorTests
         Assert.True(outcome.Unreachable);
     }
 
+    [Theory]
+    [InlineData("services", "hotfix", "certs")]
+    [InlineData("hotfix", "certs", "services")]
+    public async Task One_slow_section_does_not_cost_the_others(params string[] sections)
+    {
+        Route(c => c.CommandName == FleetCommands.GetHotFix
+            ? new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Unreachable, TimedOut = true, Error = "No response within 30 s" }
+            : new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Ok });
+
+        var result = await Collector.CollectAsync("srv1", sections, CancellationToken.None);
+
+        Assert.Equal(("hotfix", true, false), Assert.Single(result.Outcomes.Where(o => o.Error is not null).Select(o => (o.Section, o.TimedOut, o.Unreachable))));
+        Assert.NotNull(result.Snapshot.Services);
+        Assert.NotNull(result.Snapshot.Certs);
+        Assert.Null(result.Snapshot.Hotfix);
+    }
+
     [Fact]
     public async Task Partial_registry_output_with_errors_still_maps()
     {
