@@ -210,7 +210,7 @@ deploy/
 | `Test-AiOpsPrerequisites.ps1` | MCP host, operator, elevated | nothing |
 | `Install-AiOpsMcp.ps1` | MCP host, elevated | install directory, config, the `AiOpsMcp` service |
 | `Uninstall-AiOpsMcp.ps1` | MCP host, elevated | removes the service; the directory only with `-RemoveFiles` |
-| `Register-AIOpsReader.ps1` | fleet server, SYSTEM or admin | `AIOpsJea` module, transcript directory, `AIOpsReader` session configuration; restarts WinRM |
+| `Register-AIOpsReader.ps1` | fleet server, SYSTEM or admin | `AIOpsJea` module, transcript directory, `AIOpsReader` session configuration; restarts WinRM, and Windows moves that service to `LocalSystem` (§7) |
 | `Install-JeaEndpoint.ps1` | admin workstation, operator | stages into `C:\ProgramData\AIOps\Deploy` on each target and runs the register script there |
 | `Detect-` / `Remediate-AIOpsReader.ps1` | fleet server, SYSTEM (SCCM) | detect: nothing; remediate: as `Install-JeaEndpoint.ps1`, from the content source |
 | `Register-AIOpsScomReader.ps1` | SCOM management server, admin | `AIOpsScomReader` session configuration; restarts WinRM |
@@ -267,9 +267,11 @@ Compliant, the remediation script exits on a DC, `Install-JeaEndpoint.ps1` skips
 the register script — which every rollout path ends in — refuses a DC unless
 `-AllowDomainController` is passed. `resolve_servers` never returns DCs either.
 
-**WinRM is not reconfigured.** The register script only adds a session configuration beside
-the existing ones. `-EnsureWinRm` exists for hosts without managed WinRM and is not used by
-either rollout option.
+**The scripts do not reconfigure WinRM**: no listener, quota or start type changes, the register
+script only adds a session configuration beside the existing ones. Windows itself, however, moves
+the WinRM service into a process of its own under `LocalSystem` when it registers an endpoint
+with a virtual account (§7). `-EnsureWinRm` exists for hosts without managed WinRM and is not
+used by either rollout option.
 
 **Do not edit `AIOpsReader.psrc` per environment** — only the principal differs, and it is a
 parameter. Any change to the role's cmdlet or parameter lists is a security decision.
@@ -440,6 +442,26 @@ the next evaluation registers the endpoint again.
 Unregister-PSSessionConfiguration -Name AIOpsReader -Force
 Remove-Item "$env:ProgramFiles\WindowsPowerShell\Modules\AIOpsJea" -Recurse -Force
 Remove-Item 'C:\ProgramData\AIOps' -Recurse -Force      # transcripts and staging - archive the transcripts first if they must be retained
+```
+
+One thing stays behind. When an endpoint with a virtual account is registered, Windows moves the
+WinRM service into a process of its own and changes its account from `NetworkService` to
+`LocalSystem`; unregistering does not undo that. WinRM works either way. To put the service back,
+first make sure that no other endpoint on the server runs under a virtual account, a gMSA or
+stored credentials (the first command must return nothing), then run the rest in Windows
+PowerShell at the server itself, not over a remote session. The values are the defaults of Windows
+Server 2025; for another version, read them with `sc.exe qc WinRM` and `sc.exe qprivs WinRM` on a
+server that never had such an endpoint.
+
+```powershell
+Get-PSSessionConfiguration | Where-Object { "$($_.RunAsVirtualAccount)" -eq 'True' -or $_.GroupManagedServiceAccount -or $_.RunAsUser }
+```
+
+```powershell
+Stop-Service WinRM -Force
+sc.exe config WinRM type= share obj= 'NT AUTHORITY\NetworkService' password= '""'
+sc.exe privs WinRM 'SeAssignPrimaryTokenPrivilege/SeAuditPrivilege/SeChangeNotifyPrivilege/SeCreateGlobalPrivilege/SeImpersonatePrivilege'
+Start-Service WinRM
 ```
 
 **SCOM management server**: the same three commands with `-Name AIOpsScomReader`, and remove
