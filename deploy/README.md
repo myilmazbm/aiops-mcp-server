@@ -374,6 +374,8 @@ one MCP `initialize` request to the loopback address.
 **Upgrade**: build a new package, extract it on the host, re-run the installer with the same
 parameters. Configuration and logs are kept. The previous installation is copied aside before
 the files are replaced; a failed copy is rolled back from it and the service is restarted.
+An `appsettings.Production.json` that is not JSON in UTF-8 is refused before anything is changed; Windows
+PowerShell 5.1 also refuses comments and trailing commas in it, which the service itself accepts.
 A new version can bring a change of the database schema, so the gMSA needs `db_ddladmin` (Quick start,
 step 3) at every upgrade, not only at the first start. Without it no inventory is stored, neither of
 Windows nor of Linux servers, and the log says *Inventory schema migration failed*.

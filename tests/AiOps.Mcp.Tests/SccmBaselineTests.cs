@@ -1,3 +1,4 @@
+using System.Management.Automation.Language;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 
@@ -37,8 +38,14 @@ public sealed class SccmBaselineTests : IDisposable
     [InlineData(Principal)]
     [InlineData(@"CONTOSO\İzleme Işığı Grubu")]
     [InlineData(@"CONTOSO\O'Brien Team")]
+    // PowerShell ends a single-quoted string at a typographic apostrophe too.
+    [InlineData("CONTOSO\\O\u2019Brien\u2019\u2019s Team")]
     public async Task A_server_the_current_scripts_registered_is_compliant(string principal)
         => Assert.Equal("Compliant", await DetectAsync("Register", principal));
+
+    [Fact]
+    public async Task The_folder_of_the_scripts_may_have_any_name()
+        => Assert.Equal("Compliant", await DetectAsync(@"Rename-Item $stage 'jea[1]'; $stage = ""$sandbox\jea[1]""; Register"));
 
     [Fact]
     public async Task Registering_again_keeps_the_server_compliant()
@@ -132,7 +139,7 @@ public sealed class SccmBaselineTests : IDisposable
                 [pscustomobject]@{} | Add-Member -MemberType ScriptMethod -Name SetAccessControl -Value { param($acl) } -PassThru
             }
 
-            function Register { $null = & "$stage\Register-AIOpsReader.ps1" -Principal '{{principal.Replace("'", "''")}}' -WarningAction SilentlyContinue }
+            function Register { $null = & "$stage\Register-AIOpsReader.ps1" -Principal '{{CodeGeneration.EscapeSingleQuotedStringContent(principal)}}' -WarningAction SilentlyContinue }
             function Edit($file, $old, $new) {
                 $text = [System.IO.File]::ReadAllText($file)
                 if (-not $text.Contains($old)) { throw "'$old' is not in $file" }
