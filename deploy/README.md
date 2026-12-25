@@ -565,7 +565,8 @@ sweep* and *Inventory of <server> is incomplete*.
 `proxy_set_header Authorization $http_authorization;`.
 
 **Zabbix or Grafana finds nothing.** Usually the read-only account may not see the object: Zabbix
-needs Read on the host group, Grafana the Viewer role on the folder.
+needs Read on the host group, Grafana the Viewer role on the folder. A Zabbix host is listed without its
+templates → Read on the groups of the templates (§11).
 
 **Zabbix or Grafana alerts do not arrive.** The sender shows the answer of the MCP host: Zabbix under
 *Reports → Action log*, Grafana next to the contact point. The log of the service has the other side.
@@ -575,9 +576,9 @@ contact point, or raise `Alerts:MaxBodyBytes`. 415 → an extra header in Grafan
 `application/json`. 400 → a custom payload in Grafana, or a field that SCOM's command did not fill (§12).
 The *Test* dialog of a media type in Zabbix does not fill in macros: it ends with the message about
 *Send to*, or with 400 when only the address is typed in. Test with a real problem instead.
-Accepted but not at the orchestrator → `Alerts:ForwardUrl`,
-and flow 12 of §6. No line in the log and no error in Grafana → the rule names its contact point directly
-and passes the notification policies by (§12, step 3 for Grafana).
+Accepted but not at the orchestrator → `Alerts:ForwardUrl`, and flow 12 of §6; *answered with a redirect*
+in the log → enter the address that takes the alert itself (§12). No line in the log and no error in
+Grafana → the rule names its contact point directly and passes the notification policies by (§12, step 3 for Grafana).
 
 ## 9. Clients
 
@@ -747,7 +748,9 @@ look at its group or folder permissions.
    UI elements but one (Zabbix insists on one, for example *Dashboards*) and all actions, enable API access, and set the API methods to an **allow list** with
    exactly `event.get`, `history.get`, `host.get`, `hostgroup.get`, `item.get`, `problem.get`,
    `trend.get` and `trigger.get`. Up to 7.x an empty list means "no restriction".
-2. User group with *Read* (not *Read-write*) on the host groups the LLM may see.
+2. User group with *Read* (not *Read-write*) on the host groups the LLM may see. To see which templates a
+   host uses, the account also needs *Read* on the groups of the templates: tab *Template permissions*, in 6.0
+   the host groups that hold them, such as *Templates/Databases*.
 3. User with that role, in that group only, and an API token for it with an expiry date.
 
 Parameters of item keys are shown as `[...]` unless they are known to be harmless, because
@@ -808,6 +811,10 @@ the quick start again. The parameter replaces the list, so name all of them each
 alert is sent again, by default three times in all (`Alerts:ForwardAttempts`), and the alerts behind it
 wait. The same alert can therefore arrive more than once. Recognise it by `source`, `alertId`, `name`
 and `server` together: whoever may post to the webhooks can make up an id.
+
+`Alerts:ForwardUrl` must be the address that takes the alert and answers with 2xx itself. A redirect with
+301, 302 or 303 is followed without the content of the alert, so it counts as a failed attempt; 307 and
+308 repeat the content.
 
 The orchestrator must know `source` before you connect Zabbix or Grafana. The text of an alert comes
 from the monitored systems: hand it to the LLM as data, never as an instruction.

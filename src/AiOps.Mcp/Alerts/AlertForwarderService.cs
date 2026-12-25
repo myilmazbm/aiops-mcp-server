@@ -69,11 +69,25 @@ public sealed class AlertForwarderService(
                 using var response = await client.PostAsJsonAsync(_options.ForwardUrl, alert, JsonSerializerOptions.Web, cancellationToken)
                     .ConfigureAwait(false);
 
-                if (response.IsSuccessStatusCode)
+                // The client follows a 301, 302 or 303 with a GET, which has no body: a page that answers
+                // it with 200 has not seen the alert. 307 and 308 repeat the POST.
+                if (response.RequestMessage is { RequestUri: { } address } sent && sent.Method == HttpMethod.Get)
+                {
+                    // Not as the address to enter: it is where the GETs ended, possibly a sign-in page.
+                    // The query is left out because such a page is given its parameters there.
+                    logger.LogWarning(
+                        "Forwarding alert {AlertId} attempt {Attempt} was answered with a redirect, which leads to {Address} without the alert; Alerts:ForwardUrl must be the address that takes the alert and answers with 2xx itself",
+                        alert.AlertId, attempt, $"{address.Scheme}://{address.Authority}{address.AbsolutePath}");
+                }
+                else if (response.IsSuccessStatusCode)
+                {
                     return true;
-
-                logger.LogWarning("Forwarding alert {AlertId} attempt {Attempt} got HTTP {Status}",
-                    alert.AlertId, attempt, (int)response.StatusCode);
+                }
+                else
+                {
+                    logger.LogWarning("Forwarding alert {AlertId} attempt {Attempt} got HTTP {Status}",
+                        alert.AlertId, attempt, (int)response.StatusCode);
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
