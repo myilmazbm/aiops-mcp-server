@@ -26,18 +26,19 @@ public class ZabbixHostTests(ZabbixServer server)
     }
 
     /// <summary>
-    /// The host has a template. Zabbix lists it only to accounts with a right on the template's
-    /// group, which the account of the README does not have.
+    /// The first host has two templates, one of them in a group the account may not read; the second
+    /// host has only that one. Zabbix leaves it out of both without saying so.
     /// </summary>
     [SkippableFact]
-    public async Task Templates_stay_empty_without_a_right_on_them()
+    public async Task Only_templates_the_account_may_read_are_listed()
     {
         server.Require();
 
         var result = await server.HostsAsync("apitest-srv1");
 
-        // Below 6.2 templates live in host groups, and this one is in a group the account reads.
-        Check.List(server.Version < new Version(6, 2) ? ["apitest-template"] : [], Host(result, "apitest-srv1").Templates, result);
+        Check.List(["apitest-template"], Host(result, "apitest-srv1").Templates, result);
+        Check.List([], Host(result, "apitest-srv10").Templates, result);
+        Check.That(result.Notes is [var note] && note.Contains("may not read", StringComparison.Ordinal), result);
     }
 
     [SkippableFact]

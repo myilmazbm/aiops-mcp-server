@@ -42,6 +42,9 @@ public static class ZabbixTools
     public const int MaxArgumentLength = 255;
     private const int MaxNamesPerHost = 10;
     private const int MaxUnsupportedRows = 10_000;
+    /// <summary>Zabbix leaves them out without a word, so an account without the right looks like a host without templates.</summary>
+    private const string HiddenTemplates =
+        "A host listed without templates may still have some: Zabbix leaves out templates that the API account may not read. It needs Read on their groups, not only on the host groups.";
 
     private static readonly Version HostGroups = new(6, 2);
     private static readonly Version ActiveAvailability = new(6, 2);
@@ -311,7 +314,7 @@ public static class ZabbixTools
     }
 
     [McpServerTool(Name = "get_zabbix_hosts", ReadOnly = true)]
-    [Description("Hosts known to Zabbix and whether Zabbix can reach them: availability and error of every polled address (agent, SNMP, IPMI, JMX), maintenance, groups, linked templates and the number of items that fail to collect. Use it to tell 'the host is healthy' from 'Zabbix gets no data', or with only_unavailable=true to list everything Zabbix cannot reach.")]
+    [Description("Hosts known to Zabbix and whether Zabbix can reach them: availability and error of every polled address (agent, SNMP, IPMI, JMX), maintenance, groups, linked templates (those the API account may read) and the number of items that fail to collect. Use it to tell 'the host is healthy' from 'Zabbix gets no data', or with only_unavailable=true to list everything Zabbix cannot reach.")]
     public static async Task<GetZabbixHostsResult> GetZabbixHosts(
         ZabbixApi api,
         IOptions<ZabbixOptions> options,
@@ -389,12 +392,14 @@ public static class ZabbixTools
                     unsupported = failing.CountBy(id => id, StringComparer.Ordinal).ToDictionary(c => c.Key, c => c.Value, StringComparer.Ordinal);
             }
 
+            var mapped = rows.Select(r => MapHost(r, unsupported)).ToList();
             return new GetZabbixHostsResult
             {
                 Status = error is null ? "ok" : "partial",
                 Error = error,
                 Truncated = truncated,
-                Hosts = rows.Select(r => MapHost(r, unsupported)).ToList(),
+                Notes = mapped.Any(h => h.Templates.Count == 0) ? [HiddenTemplates] : [],
+                Hosts = mapped,
             };
         }
     }

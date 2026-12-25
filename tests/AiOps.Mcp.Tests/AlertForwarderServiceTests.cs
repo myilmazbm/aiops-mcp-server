@@ -1,7 +1,11 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
 using AiOps.Contracts;
 using AiOps.Mcp.Alerts;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -49,11 +53,11 @@ public class AlertForwarderServiceTests
     private readonly LogCapture _log = new();
 
     private (AlertForwarderService Service, AlertQueue Queue) CreateService(
-        HttpMessageHandler handler, int retryDelayMs = 0, TimeSpan? timeout = null)
+        HttpMessageHandler handler, int retryDelayMs = 0, TimeSpan? timeout = null, string forwardUrl = "http://orchestrator:5000/alerts")
     {
         var options = Options.Create(new AlertsOptions
         {
-            ForwardUrl = "http://orchestrator:5000/alerts",
+            ForwardUrl = forwardUrl,
             ForwardAttempts = 3,
             ForwardRetryDelayMs = retryDelayMs,
         });
@@ -134,6 +138,72 @@ public class AlertForwarderServiceTests
 
         Assert.False(forwarded);
         Assert.Equal(3, handler.Bodies.Count);
+    }
+
+    /// <summary>
+    /// An address that has moved, for example to https. The new one takes everything, as a sign-in
+    /// page does, and records what it gets.
+    /// </summary>
+    private static async Task<(WebApplication App, ConcurrentQueue<string> Received)> StartMovedOrchestratorAsync(int redirect)
+    {
+        var builder = WebApplication.CreateEmptyBuilder(new());
+        builder.WebHost.UseKestrelCore().UseUrls("http://127.0.0.1:0");
+        var app = builder.Build();
+        var received = new ConcurrentQueue<string>();
+        app.Run(async context =>
+        {
+            if (context.Request.Path == "/alerts")
+            {
+                context.Response.StatusCode = redirect;
+                context.Response.Headers.Location = "/moved?state=private";
+                return;
+            }
+
+            using var reader = new StreamReader(context.Request.Body);
+            received.Enqueue($"{context.Request.Method} {context.Request.Path} {await reader.ReadToEndAsync()}");
+        });
+        await app.StartAsync();
+        return (app, received);
+    }
+
+    [Theory]
+    [InlineData(301)]
+    [InlineData(302)]
+    [InlineData(303)]
+    public async Task A_redirect_that_loses_the_alert_is_not_a_delivery(int redirect)
+    {
+        var (app, received) = await StartMovedOrchestratorAsync(redirect);
+        await using var orchestrator = app;
+        using var handler = new SocketsHttpHandler { UseProxy = false };
+        var (service, _) = CreateService(handler, forwardUrl: app.Urls.Single() + "/alerts");
+
+        Assert.False(await service.TryForwardAsync(Alert(), CancellationToken.None));
+
+        // The HTTP client follows with a GET, and that has no body.
+        Assert.Equal(["GET /moved ", "GET /moved ", "GET /moved "], received);
+        Assert.Equal(3, _log.Lines.Count);
+        Assert.All(_log.Lines, l =>
+        {
+            Assert.Contains($"a redirect, which leads to {app.Urls.Single()}/moved without the alert", l);
+            Assert.Contains("Alerts:ForwardUrl", l);
+            Assert.DoesNotContain("private", l);
+        });
+    }
+
+    [Theory]
+    [InlineData(307)]
+    [InlineData(308)]
+    public async Task A_redirect_that_keeps_the_alert_is_followed(int redirect)
+    {
+        var (app, received) = await StartMovedOrchestratorAsync(redirect);
+        await using var orchestrator = app;
+        using var handler = new SocketsHttpHandler { UseProxy = false };
+        var (service, _) = CreateService(handler, forwardUrl: app.Urls.Single() + "/alerts");
+
+        Assert.True(await service.TryForwardAsync(Alert(), CancellationToken.None));
+
+        Assert.StartsWith("""POST /moved {"alertId":"a1",""", Assert.Single(received));
+        Assert.Empty(_log.Lines);
     }
 
     [Fact]

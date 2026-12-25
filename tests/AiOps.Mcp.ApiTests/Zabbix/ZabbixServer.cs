@@ -180,9 +180,9 @@ public sealed class ZabbixServer : IAsyncLifetime
         if (!_admin.FullVersion.StartsWith(version + ".", StringComparison.Ordinal))
             throw new InvalidOperationException($"This is Zabbix {_admin.FullVersion}, not {version}.");
 
-        var groups = await CreateHostsAsync();
+        var (hostGroups, templateGroups) = await CreateHostsAsync();
         await CreateItemsAsync();
-        await CreateAccountAsync(groups);
+        await CreateAccountAsync(hostGroups, templateGroups);
 
         // Created last: once its value is accepted, the server knows all the other items as well. It reads
         // the triggers after the items, so only the second one, which it finds with a later refresh, proves
@@ -211,24 +211,30 @@ public sealed class ZabbixServer : IAsyncLifetime
         return Task.CompletedTask;
     }
 
-    /// <summary>Returns the groups the restricted account may read.</summary>
-    private async Task<string[]> CreateHostsAsync()
+    /// <summary>Returns the groups the restricted account may read. Before 6.2 templates are in host groups as well.</summary>
+    private async Task<(string[] Hosts, string[] Templates)> CreateHostsAsync()
     {
         var main = await _admin!.CreateAsync("hostgroup.create", "groupids", new { name = "ApiTest" });
         var web = await _admin.CreateAsync("hostgroup.create", "groupids", new { name = "ApiTest/Web" });
         var other = await _admin.CreateAsync("hostgroup.create", "groupids", new { name = "ApiTest-Other" });
         var concealed = await _admin.CreateAsync("hostgroup.create", "groupids", new { name = "Concealed" });
-        var templates = Version >= TemplateGroups
-            ? await _admin.CreateAsync("templategroup.create", "groupids", new { name = "ApiTest templates" })
-            : main;
-        var template = await _admin.CreateAsync("template.create", "templateids", new { host = "apitest-template", groups = new[] { new { groupid = templates } } });
+        var readableTemplates = main;
+        var concealedTemplates = concealed;
+        if (Version >= TemplateGroups)
+        {
+            readableTemplates = await _admin.CreateAsync("templategroup.create", "groupids", new { name = "ApiTest templates" });
+            concealedTemplates = await _admin.CreateAsync("templategroup.create", "groupids", new { name = "Concealed templates" });
+        }
+
+        var template = await AddTemplateAsync("apitest-template", readableTemplates);
+        var concealedTemplate = await AddTemplateAsync("apitest-concealed-template", concealedTemplates);
 
         await AddAsync("apitest-srv1", "API Test 1", main, new()
         {
             ["macros"] = new[] { new { macro = "{$APITEST.VOLUME}", value = "data" } },
-            ["templates"] = new[] { new { templateid = template } },
+            ["templates"] = new[] { new { templateid = template }, new { templateid = concealedTemplate } },
         });
-        await AddAsync("apitest-srv10", "API Test 10", main);
+        await AddAsync("apitest-srv10", "API Test 10", main, new() { ["templates"] = new[] { new { templateid = concealedTemplate } } });
         await AddAsync(PassiveHost, "API Test web", web, Agent("127.0.0.1"));
         await AddAsync("apitest-ip5", "API Test address 5", other, Agent("192.0.2.5"));
         await AddAsync("apitest-ip50", "API Test address 50", other, Agent("192.0.2.50"));
@@ -237,7 +243,10 @@ public sealed class ZabbixServer : IAsyncLifetime
         if (Version >= ActiveAvailability)
             await AddAsync(ActiveHost, "API Test active", main);
         await AddAsync(HiddenHost, "API Test concealed", concealed);
-        return [main, web, other];
+        return ([main, web, other], [readableTemplates]);
+
+        Task<string> AddTemplateAsync(string host, string group)
+            => _admin!.CreateAsync("template.create", "templateids", new { host, groups = new[] { new { groupid = group } } });
 
         async Task AddAsync(string host, string name, string group, Dictionary<string, object>? more = null)
             => _hostIds[host] = await _admin!.CreateAsync("host.create", "hostids",
@@ -308,7 +317,7 @@ public sealed class ZabbixServer : IAsyncLifetime
     }
 
     /// <summary>The role, group and token of deploy/README.md section 11, not a shortcut: what they allow is part of the test.</summary>
-    private async Task CreateAccountAsync(string[] readable)
+    private async Task CreateAccountAsync(string[] hostGroups, string[] templateGroups)
     {
         var role = await _admin!.CreateAsync("role.create", "roleids", new Dictionary<string, object>
         {
@@ -325,11 +334,10 @@ public sealed class ZabbixServer : IAsyncLifetime
                 ["api"] = Enum.GetValues<ZabbixMethod>().Select(ZabbixApi.WireName).ToArray(),
             },
         });
-        var group = await _admin.CreateAsync("usergroup.create", "usrgrpids", new Dictionary<string, object>
-        {
-            ["name"] = "AIOps read-only",
-            [Version >= TemplateGroups ? "hostgroup_rights" : "rights"] = readable.Select(id => new { id, permission = 2 }).ToArray(),
-        });
+        var rights = Version >= TemplateGroups
+            ? new Dictionary<string, object> { ["hostgroup_rights"] = Read(hostGroups), ["templategroup_rights"] = Read(templateGroups) }
+            : new() { ["rights"] = Read(hostGroups.Union(templateGroups)) };
+        var group = await _admin.CreateAsync("usergroup.create", "usrgrpids", new Dictionary<string, object>(rights) { ["name"] = "AIOps read-only" });
         // Never used and never shown: the account signs in with its token. The end satisfies the password rules.
         var password = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)) + "Aa1!";
         ToolResult.Hide(password);
@@ -339,6 +347,8 @@ public sealed class ZabbixServer : IAsyncLifetime
             new { name = "aiops", userid = user, expires_at = DateTimeOffset.UtcNow.AddDays(1).ToUnixTimeSeconds() });
         var generated = await _admin.CallAsync("token.generate", new[] { token });
         MonitoringClient.SetToken(TokenVariable, generated[0].GetProperty("token").GetString()!);
+
+        static object Read(IEnumerable<string> groups) => groups.Select(id => new { id, permission = 2 }).ToArray();
     }
 
     private async Task RaiseProblemsAsync()

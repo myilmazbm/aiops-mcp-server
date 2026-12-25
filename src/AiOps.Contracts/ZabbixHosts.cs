@@ -9,6 +9,9 @@ public sealed record GetZabbixHostsResult
 
     public bool Truncated { get; init; }
 
+    /// <summary>What an incomplete answer may be hiding: Zabbix leaves out what the account may not read.</summary>
+    public IReadOnlyList<string> Notes { get; init; } = [];
+
     public IReadOnlyList<ZabbixHostDto> Hosts { get; init; } = [];
 }
 
@@ -37,6 +40,8 @@ public sealed record ZabbixHostDto
 
     /// <summary>The first 10 only, like Templates.</summary>
     public IReadOnlyList<string> Groups { get; init; } = [];
+
+    /// <summary>Only those in groups the account may read. An empty list does not mean that none is linked.</summary>
     public IReadOnlyList<string> Templates { get; init; } = [];
 
     /// <summary>Enabled items that currently fail to collect. Null when it could not be counted; never read null as zero.</summary>

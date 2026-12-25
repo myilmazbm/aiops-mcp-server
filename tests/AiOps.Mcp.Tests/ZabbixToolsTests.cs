@@ -565,6 +565,27 @@ public class ZabbixToolsTests
         Assert.Equal(0, Assert.Single((await GetHosts(zabbix.On("item.get", "[]"))).Hosts).UnsupportedItems);
     }
 
+    /// <summary>Zabbix does not say that it left templates out. ZabbixHostTests in the API tests shows that it does.</summary>
+    [Theory]
+    [InlineData("6.0.40", "groups")]
+    [InlineData("8.0.0", "hostgroups")]
+    public async Task A_host_without_templates_comes_with_the_possible_reason(string version, string groups)
+    {
+        var all = Host(groups);
+        var none = all.Replace("""{"templateid":"3","name":"Linux by Zabbix agent"}""", "", StringComparison.Ordinal);
+        var mixed = $"[{all.Trim()[1..^1]},{none.Trim()[1..^1]}]";
+
+        Assert.Empty((await GetHosts(new FakeZabbix(version).On("host.get", all))).Notes);
+        Assert.Empty((await GetHosts(new FakeZabbix(version))).Notes);
+        foreach (var answer in new[] { none, mixed })
+        {
+            var result = await GetHosts(new FakeZabbix(version).On("host.get", answer));
+            Assert.Equal("ok", result.Status);
+            Assert.Empty(result.Hosts[^1].Templates);
+            Assert.Contains("may not read", Assert.Single(result.Notes));
+        }
+    }
+
     [Fact]
     public async Task Host_list_is_capped()
     {
