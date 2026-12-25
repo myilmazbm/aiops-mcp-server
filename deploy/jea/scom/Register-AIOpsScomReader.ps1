@@ -66,7 +66,7 @@ $transcriptAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSyste
 # Same module as the fleet role; a second role capability file alongside it.
 $roleCapDir = Join-Path $modulePath 'RoleCapabilities'
 if (-not (Test-Path $roleCapDir)) { New-Item -ItemType Directory -Path $roleCapDir -Force | Out-Null }
-Copy-Item -Path (Join-Path $scriptRoot 'AIOpsScomReader.psrc') -Destination (Join-Path $roleCapDir 'AIOpsScomReader.psrc') -Force
+Copy-Item -LiteralPath (Join-Path $scriptRoot 'AIOpsScomReader.psrc') -Destination (Join-Path $roleCapDir 'AIOpsScomReader.psrc') -Force
 if (-not (Test-Path (Join-Path $modulePath "$moduleName.psd1"))) {
     New-ModuleManifest -Path (Join-Path $modulePath "$moduleName.psd1") -ModuleVersion '1.0.0' -Description 'AIOps JEA role capabilities'
 }
@@ -75,15 +75,20 @@ if (-not (Test-Path (Join-Path $modulePath "$moduleName.psd1"))) {
 # Files (writable by SYSTEM/Administrators only), not %TEMP% and not the transcript directory:
 # the latter grants $Principal Modify, and whoever can rewrite this file between validation and
 # registration decides who may connect and under which account the session runs.
-$psscContent = (Get-Content -Path (Join-Path $scriptRoot 'AIOpsScomReader.pssc') -Raw) -replace '__AIOPS_PRINCIPAL__', $Principal
-$psscPath    = Join-Path $modulePath 'AIOpsScomReader.generated.pssc'
+# The name goes into a single-quoted string, which PowerShell also ends at a typographic apostrophe,
+# and not through -replace, which reads a "$" in the new text as a reference.
+$psscTemplate = Get-Content -LiteralPath (Join-Path $scriptRoot 'AIOpsScomReader.pssc') -Raw -Encoding UTF8
+$psscContent  = $psscTemplate.Replace("'__AIOPS_PRINCIPAL__'", "'$([System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Principal))'")
+$psscPath     = Join-Path $modulePath 'AIOpsScomReader.generated.pssc'
 if (Test-Path -LiteralPath $psscPath) { Remove-Item -LiteralPath $psscPath -Force }
 
 try {
     Set-Content -Path $psscPath -Value $psscContent -Encoding UTF8
     if (-not (Test-PSSessionConfigurationFile -Path $psscPath)) { throw "Generated session configuration file is invalid: $psscPath" }
 
-    if (Get-PSSessionConfiguration -Name $endpointName -ErrorAction SilentlyContinue) {
+    # Not Get-PSSessionConfiguration: it evaluates the registered file, and for a damaged one it
+    # ends this script whatever -ErrorAction says, so the endpoint could never be repaired.
+    if (Test-Path -LiteralPath "WSMan:\localhost\Plugin\$endpointName") {
         Unregister-PSSessionConfiguration -Name $endpointName -Force
     }
     Register-PSSessionConfiguration -Name $endpointName -Path $psscPath -Force | Out-Null

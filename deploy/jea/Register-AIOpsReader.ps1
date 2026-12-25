@@ -94,7 +94,7 @@ $roleCapDir = Join-Path $modulePath 'RoleCapabilities'
 if (-not (Test-Path $roleCapDir)) {
     New-Item -ItemType Directory -Path $roleCapDir -Force | Out-Null
 }
-Copy-Item -Path (Join-Path $scriptRoot 'AIOpsReader.psrc') -Destination (Join-Path $roleCapDir 'AIOpsReader.psrc') -Force
+Copy-Item -LiteralPath (Join-Path $scriptRoot 'AIOpsReader.psrc') -Destination (Join-Path $roleCapDir 'AIOpsReader.psrc') -Force
 New-ModuleManifest -Path (Join-Path $modulePath "$moduleName.psd1") -ModuleVersion '1.0.0' -Description 'AIOps JEA role capabilities'
 
 # 3. Materialize the session configuration with the real principal.
@@ -107,9 +107,10 @@ New-ModuleManifest -Path (Join-Path $modulePath "$moduleName.psd1") -ModuleVersi
 #    Only the quoted key is replaced: Detect-AIOpsReader.ps1 puts the placeholder back into the
 #    registered file and compares the result with the template. Any other change made to the
 #    text here would make every server NonCompliant, and restart its WinRM, at every evaluation.
-#    An apostrophe in a group name is doubled, as a single-quoted string needs it.
-$psscTemplate = Get-Content -Path (Join-Path $scriptRoot 'AIOpsReader.pssc') -Raw -Encoding UTF8
-$psscContent  = $psscTemplate.Replace("'__AIOPS_PRINCIPAL__'", "'$($Principal.Replace("'", "''"))'")
+#    An apostrophe in a group name is doubled, as a single-quoted string needs it; PowerShell also
+#    ends such a string at a typographic one.
+$psscTemplate = Get-Content -LiteralPath (Join-Path $scriptRoot 'AIOpsReader.pssc') -Raw -Encoding UTF8
+$psscContent  = $psscTemplate.Replace("'__AIOPS_PRINCIPAL__'", "'$([System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Principal))'")
 $psscPath     = Join-Path $modulePath 'AIOpsReader.generated.pssc'
 if (Test-Path -LiteralPath $psscPath) { Remove-Item -LiteralPath $psscPath -Force }
 

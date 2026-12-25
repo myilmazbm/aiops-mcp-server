@@ -48,7 +48,23 @@ param(
 $ErrorActionPreference = 'Stop'
 $serviceName = 'AiOpsMcp'
 $configName  = 'appsettings.Production.json'
-$configPath  = Join-Path $InstallDir $configName
+
+# Absolute and without a backslash at the end: Windows PowerShell 5.1 puts a path that contains a
+# space in quotes, and a backslash before the closing quote joins it to the next argument. The root
+# of a drive keeps it, because "D:" means the current folder of that drive.
+function Resolve-Folder {
+    param([Parameter(Mandatory)] [string]$Path)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    if ($full -match '^[A-Za-z]:\\$') { return $full }
+    return $full.TrimEnd('\')
+}
+$isDrive    = $InstallDir -match '^\w+:$'
+$PublishDir = Resolve-Folder $PublishDir
+$InstallDir = Resolve-Folder $InstallDir
+if ($isDrive -or $InstallDir -eq [System.IO.Path]::GetPathRoot($InstallDir)) {
+    throw "InstallDir must be a folder of its own, not '$InstallDir': whatever else is in it gets deleted."
+}
+$configPath = Join-Path $InstallDir $configName
 
 # Sets $Config.<Path[0]>.<Path[1]>... = $Value and creates the intermediate objects when the
 # existing file does not have them yet. ConvertFrom-Json returns a PSCustomObject on Windows
@@ -73,6 +89,24 @@ function Set-ConfigValue {
     $node | Add-Member -NotePropertyName $Path[$Path.Length - 1] -NotePropertyValue $Value -Force
 }
 
+# The arguments go to sc.exe as one string: Windows PowerShell 5.1 does not escape quotes within an
+# argument, PowerShell 7 does, and the path of the service needs them.
+function Invoke-ServiceControl {
+    param([Parameter(Mandatory)] [string]$Verb, [Parameter(Mandatory)] [string]$Arguments)
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName               = @(Get-Command sc.exe -CommandType Application)[0].Path
+    $start.Arguments              = "$Verb $serviceName $Arguments"
+    $start.UseShellExecute        = $false
+    $start.CreateNoWindow         = $true
+    $start.RedirectStandardOutput = $true
+    $process = [System.Diagnostics.Process]::Start($start)
+    $answer  = $process.StandardOutput.ReadToEnd().Trim()
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) {
+        throw "sc.exe $Verb failed with exit code $($process.ExitCode); $serviceName was not started. $answer"
+    }
+}
+
 # Optional integrations. Setting => value for the parameters that were passed; the same table
 # feeds a fresh configuration and an upgrade, so neither can forget one.
 $integrationSettings = [ordered]@{}
@@ -95,8 +129,21 @@ foreach ($secretPath in @($LinuxKnownHostsFile, $LinuxIdentityFile, $ZabbixToken
     }
 }
 
-if (-not (Test-Path $PublishDir)) { throw "PublishDir not found: $PublishDir" }
+if (-not (Test-Path -LiteralPath $PublishDir)) { throw "PublishDir not found: $PublishDir" }
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
+
+# Read before anything is changed: a file that turns out to be unreadable halfway through would
+# leave the service stopped. The service reads it as UTF-8, with or without a byte order mark;
+# a file in another encoding is refused, because its letters would be lost when it is written back.
+$config = $null
+if (Test-Path -LiteralPath $configPath) {
+    try {
+        $config = [System.IO.File]::ReadAllText($configPath, (New-Object System.Text.UTF8Encoding($false, $true))) | ConvertFrom-Json
+    } catch {
+        throw "$configPath must be JSON in UTF-8 (in Windows PowerShell 5.1 also without comments and trailing commas); nothing was changed. $($_.Exception.Message)"
+    }
+    if ($null -eq $config) { throw "$configPath is empty; nothing was changed. Restore it, or delete it to have a new one written." }
+}
 
 # 1. Stop the service before touching any file: the running host holds AiOps.Mcp.exe and its
 #    DLLs open, so a copy over a running installation fails with the files already deleted.
@@ -104,6 +151,13 @@ Write-Host "[1/5] Stopping $serviceName (if installed)"
 $service        = Get-Service $serviceName -ErrorAction SilentlyContinue
 $serviceExisted = [bool]$service
 $wasRunning     = $false
+# Whatever goes wrong from here on, the operator has to know that the service is down.
+trap {
+    if ($wasRunning -and (Get-Service $serviceName -ErrorAction SilentlyContinue).Status -ne 'Running') {
+        Write-Warning "$serviceName ran before and is stopped now."
+    }
+    break
+}
 if ($service) {
     $wasRunning = ($service.Status -ne 'Stopped')
     if ($wasRunning) {
@@ -124,7 +178,9 @@ if (Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
     $rollbackDir = Join-Path $env:TEMP ("AiOpsMcp-rollback-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
     robocopy $InstallDir $rollbackDir /MIR /XD logs /R:2 /W:2 /NFL /NDL /NJH /NJS | Out-Null
     if ($LASTEXITCODE -ge 8) {
-        throw "Could not take a rollback copy of $InstallDir (robocopy exit code $LASTEXITCODE); nothing was changed."
+        $copyExitCode = $LASTEXITCODE
+        if ($wasRunning) { Start-Service $serviceName -ErrorAction SilentlyContinue }
+        throw "Could not take a rollback copy of $InstallDir (robocopy exit code $copyExitCode); nothing was changed."
     }
 }
 
@@ -138,17 +194,18 @@ if ($copyExitCode -ge 8) {
             throw "Copy failed and the rollback failed as well. The previous installation is still in $rollbackDir - restore it by hand before starting $serviceName."
         }
         if ($wasRunning) { Start-Service $serviceName -ErrorAction SilentlyContinue }
-        throw "robocopy failed with exit code $copyExitCode; $InstallDir was restored to its previous content and the service was restarted."
+        throw "robocopy failed with exit code $copyExitCode; $InstallDir was restored to its previous content."
     }
-    throw "robocopy failed with exit code $copyExitCode; $InstallDir holds an incomplete first install and the service was not started."
+    # A service that exists already runs from another folder, which is untouched.
+    if ($wasRunning) { Start-Service $serviceName -ErrorAction SilentlyContinue }
+    throw "robocopy failed with exit code $copyExitCode; $InstallDir holds an incomplete first install."
 }
 if ($rollbackDir) { Remove-Item -LiteralPath $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue }
 
 # 3. Environment config next to the exe. On an upgrade only the parameters that were actually
 #    passed on the command line are merged in, so hand-edited settings are not reverted.
-if (Test-Path $configPath) {
+if ($config) {
     Write-Host "[3/5] Merging the supplied parameters into the existing $configName"
-    $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
 
     if ($PSBoundParameters.ContainsKey('Port')) { Set-ConfigValue -Config $config -Path @('Urls') -Value "http://0.0.0.0:$Port" }
     Set-ConfigValue -Config $config -Path @('Inventory', 'SqlConnectionString') -Value "Server=$SqlServer;Database=AiOpsInventory;Integrated Security=true;TrustServerCertificate=true"
@@ -176,7 +233,10 @@ foreach ($setting in $integrationSettings.Keys) {
 }
 $config | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $configPath -Encoding UTF8
 
-if (@($config.Mcp.AllowedClientIps).Count -eq 0) {
+# An upgrade without -Port keeps the port of the existing configuration.
+if ("$($config.Urls)" -match '^http://[^/;]+:(\d+)') { $Port = [int]$Matches[1] }
+
+if (@($config.Mcp.AllowedClientIps | Where-Object { $_ }).Count -eq 0) {
     Write-Warning "Mcp:AllowedClientIps is empty: any host that can reach port $Port may call every tool on the fleet. Pass -AllowedClientIps with the LLM client host IPs unless the network appliances already restrict the port."
 }
 
@@ -198,13 +258,13 @@ if ($LASTEXITCODE -ne 0) { throw "icacls could not grant modify access on $logDi
 
 # 5. Service (create or update), auto-restart on failure
 Write-Host "[5/5] Registering service $serviceName as $ServiceAccount"
-$binPath = "`"$InstallDir\AiOps.Mcp.exe`" --http"
+$settings = "binPath= `"\`"$InstallDir\AiOps.Mcp.exe\`" --http`" obj= `"$ServiceAccount`" start= auto"
 if ($serviceExisted) {
-    sc.exe config $serviceName binPath= $binPath obj= $ServiceAccount start= auto | Out-Null
+    Invoke-ServiceControl config $settings
 } else {
-    sc.exe create $serviceName binPath= $binPath obj= $ServiceAccount start= auto DisplayName= 'AiOps MCP Server' | Out-Null
+    Invoke-ServiceControl create "$settings DisplayName= `"AiOps MCP Server`""
 }
-sc.exe failure $serviceName reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
+Invoke-ServiceControl failure 'reset= 86400 actions= restart/60000/restart/60000/restart/60000'
 Start-Service $serviceName
 
 # Smoke test

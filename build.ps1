@@ -58,7 +58,8 @@ foreach ($required in @($project, $testProject, $deploySrc)) {
 }
 # <OutputDir>\publish and <OutputDir>\deploy are deleted and rebuilt below, so the output
 # folder must not be the repository root (its deploy\ is the source) or a source folder.
-if ($OutputDir -ieq $repoRoot.TrimEnd('\') -or ($OutputDir + '\').StartsWith((Join-Path $repoRoot 'src') + '\', [System.StringComparison]::OrdinalIgnoreCase) -or
+if ($OutputDir -ieq $repoRoot.TrimEnd('\') -or (Test-Path -LiteralPath (Join-Path $OutputDir 'build.ps1')) -or
+    ($OutputDir + '\').StartsWith((Join-Path $repoRoot 'src') + '\', [System.StringComparison]::OrdinalIgnoreCase) -or
     ($OutputDir + '\').StartsWith($deploySrc + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "OutputDir '$OutputDir' is the repository root or one of its source folders; choose a separate folder such as .\artifacts."
 }
@@ -92,7 +93,9 @@ New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 foreach ($stale in @($publishDir, $deployDir)) {
     if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Recurse -Force }
 }
-& dotnet publish $project -c Release -r win-x64 --self-contained -o $publishDir --nologo
+# -o becomes an MSBuild property, in which these characters have a meaning of their own.
+$publishProperty = $publishDir.Replace('%', '%25').Replace("'", '%27').Replace(';', '%3B').Replace(',', '%2C')
+& dotnet publish $project -c Release -r win-x64 --self-contained -o $publishProperty --nologo
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE." }
 if (-not (Test-Path -LiteralPath (Join-Path $publishDir 'AiOps.Mcp.exe'))) {
     throw "dotnet publish reported success but $publishDir does not contain AiOps.Mcp.exe."
@@ -120,9 +123,10 @@ if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force 
 $fileCount = 0
 $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
-    $prefixLength = $OutputDir.TrimEnd('\').Length + 1
-    foreach ($folder in @($publishDir, $deployDir)) {
-        foreach ($file in (Get-ChildItem -LiteralPath $folder -Recurse -File -Force)) {
+    # The folders as Windows lists them: $OutputDir may be a short (8.3) name of a longer path.
+    foreach ($folder in (Get-ChildItem -LiteralPath $OutputDir -Directory | Where-Object { @('publish', 'deploy') -contains $_.Name })) {
+        $prefixLength = $folder.FullName.Length - $folder.Name.Length
+        foreach ($file in (Get-ChildItem -LiteralPath $folder.FullName -Recurse -File -Force)) {
             $entryName = $file.FullName.Substring($prefixLength).Replace('\', '/')
             [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $zip, $file.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Optimal)
