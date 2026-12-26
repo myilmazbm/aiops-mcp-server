@@ -12,6 +12,22 @@ public class CounterNameTableCacheTests
         public string[] Counter { get; init; } = ["238", "Processor"];
     }
 
+    /// <summary>A substitute takes a lock for every call, which would keep the callers apart.</summary>
+    private sealed class ImmediateExecutor : IRemoteExecutor
+    {
+        public Task<ServerCallResult> InvokeAsync(string server, RemoteCommand command, CancellationToken cancellationToken)
+            => Task.FromResult(new ServerCallResult
+            {
+                Server = server,
+                Status = ServerCallStatus.Ok,
+                Output = [PSObject.AsPSObject(new FakeRegistryValue())],
+            });
+
+        public Task<IReadOnlyList<ServerCallResult>> InvokeManyAsync(
+            IReadOnlyList<string> servers, RemoteCommand command, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+    }
+
     [Fact]
     public async Task One_callers_cancellation_does_not_fault_the_other_waiter()
     {
@@ -107,5 +123,16 @@ public class CounterNameTableCacheTests
         await cache.GetAsync("srv0000", executor, CancellationToken.None);
 
         await executor.Received(total + 1).InvokeAsync(Arg.Any<string>(), Arg.Any<RemoteCommand>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Servers_fetched_at_the_same_time_do_not_fail_while_the_cache_is_trimmed()
+    {
+        var executor = new ImmediateExecutor();
+        var cache = new CounterNameTableCache();
+
+        await Parallel.ForEachAsync(
+            Enumerable.Range(0, 5000), new ParallelOptions { MaxDegreeOfParallelism = 20 },
+            async (i, token) => Assert.NotNull((await cache.GetAsync($"srv{i}", executor, token)).Table));
     }
 }

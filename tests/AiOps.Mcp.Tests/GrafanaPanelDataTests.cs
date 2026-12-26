@@ -165,6 +165,11 @@ public class GrafanaPanelDataTests
 
         Assert.Contains("minimum interval", await Rejected(
             Api(Target("expr", "up"), variables: Instance, panel: ""","interval":"$instance" """), new { instance = "7h" }));
+
+        var several = await Call(Api(Target("expr", "up"), panel: ""","interval":">$step" """,
+            variables: """{"name":"step","type":"custom","query":"5m,1h","multi":true,"current":{"text":["5m","1h"],"value":["5m","1h"]}}"""));
+        Assert.Equal((300, "5m"), (several.StepSeconds, several.Variables["step"]));
+        Assert.Contains("only '5m' was used for the minimum interval", Assert.Single(several.Notes));
     }
 
     [Fact]
@@ -250,6 +255,7 @@ public class GrafanaPanelDataTests
         const string unsaved = """{"name":"host","type":"query","multi":true,"includeAll":true,"allValue":null,"options":[],"current":{"text":["All"],"value":["$__all"]}}""";
 
         Assert.Equal("up{h=~\"srv.*\"}", await Sent(Api(Target("expr", "up{h=~\"$host\"}"), variables: custom), "expr"));
+        Assert.Equal("up{h=\"srv.*\"}", await Sent(Api(Target("expr", "up{h=\"$host\"}"), variables: Hosts.Replace("\"options\"", "\"allValue\":\"srv.*\",\"options\"", StringComparison.Ordinal)), "expr", new { host = "All" }));
         Assert.Equal("up{h=~\"(srv\\\\.01|srv\\\\'02)\"}", await Sent(Api(Target("expr", "up{h=~\"$host\"}"), variables: Hosts), "expr", new { host = "All" }));
         Assert.Equal("IN ('srv.01','srv''02')", await Sent(Api(Target("rawSql", "IN ($host)"), Sql, Hosts), "rawSql", new { host = "$__all" }));
 
@@ -284,6 +290,139 @@ public class GrafanaPanelDataTests
     {
         Assert.Equal("up{e=\"prod\"}", await Sent(
             Api(Target("expr", "up{e=\"$env\"}"), variables: """{"name":"env","type":"custom","query":"prod,test","current":{}}"""), "expr"));
+    }
+
+    /// <summary>
+    /// "=" compares with one value. A list is written as the regex (a|b), which matches nothing
+    /// there and would come back as "no data", or as everything behind "!=".
+    /// </summary>
+    [Theory]
+    [InlineData("prom1", "up{host=\"$host\"}")]
+    [InlineData("prom1", "up{host != \"${host}:9100\", job=~\"x\"}")]
+    [InlineData("loki1", "{host=\"$host\"}")]
+    [InlineData("loki1", "{app=\"iis\"} |= `$host`")]
+    public async Task Several_values_are_not_compared_with_an_equals_sign(string uid, string stored)
+    {
+        const string saved = """{"name":"host","type":"query","multi":true,"includeAll":true,"options":[{"text":"srv01","value":"srv01"},{"text":"srv02","value":"srv02"}],"current":{"text":["srv01","srv02"],"value":["srv01","srv02"]}}""";
+        foreach (var requested in new object?[] { null, new { host = new[] { "srv05", "srv06" } }, new { host = "All" } })
+        {
+            var api = Api(Target("expr", stored), $$"""{"uid":"{{uid}}"}""", saved, ""","repeat":"host" """);
+            var result = await Call(api, requested);
+            Assert.Empty(api.Posts);
+            Assert.Equal(("error", "skipped"), (result.Status, result.Queries[0].Status));
+            Assert.Contains("a single value", result.Queries[0].Error);
+        }
+
+        Assert.Equal(stored.Replace("${host}", "srv05", StringComparison.Ordinal).Replace("$host", "srv05", StringComparison.Ordinal),
+            await Sent(Api(Target("expr", stored), $$"""{"uid":"{{uid}}"}""", saved), "expr", new { host = "srv05" }));
+    }
+
+    [Theory]
+    [InlineData("up{job=\"node\",host=~\"$host\"}", "up{job=\"node\",host=~\"(srv\\\\.01|srv\\\\'02)\"}")]
+    [InlineData("up{host=\"${host:pipe}\"}", "up{host=\"srv.01|srv'02\"}")] // the author's own choice
+    [InlineData("label_replace(up, \"all\", \"$host\", \"\", \"\")", "label_replace(up, \"all\", \"(srv\\\\.01|srv\\\\'02)\", \"\", \"\")")]
+    public async Task A_list_is_still_sent_where_it_can_match(string stored, string expected)
+        => Assert.Equal(expected, await Sent(Api(Target("expr", stored), variables: Hosts), "expr", new { host = new[] { "srv.01", "srv'02" } }));
+
+    private const string Influx = """{"type":"influxdb","uid":"influx1"}""";
+    private const string InfluxSources = """
+        [{"uid":"influx1","name":"Telegraf","type":"influxdb","jsonData":{"version":"InfluxQL"}},{"uid":"flux1","name":"Telegraf 2","type":"influxdb","jsonData":{"version":"Flux"}}]
+        """;
+
+    /// <summary>
+    /// The InfluxDB plugin escapes the value of a single-value variable when "$name" stands between
+    /// two slashes, but neither a number nor the notation "${name}".
+    /// </summary>
+    [Theory]
+    [InlineData("Intel[R] 82574L", "WHERE nic =~ /^$nic$/ AND $timeFilter", @"WHERE nic =~ /^Intel\[R\] 82574L$/ AND $timeFilter")]
+    [InlineData("/", "WHERE path =~ /^$nic$/", @"WHERE path =~ /^\/$/")]
+    [InlineData("Intel[R] 82574L", "WHERE nic = '$nic' AND host =~ /srv/", "WHERE nic = 'Intel[R] 82574L' AND host =~ /srv/")]
+    [InlineData("(?i)intel", "WHERE nic =~ /^${nic}$/", "WHERE nic =~ /^(?i)intel$/")]
+    [InlineData("0|1", "WHERE nic =~ /^$nic$/", "WHERE nic =~ /^0|1$/")]
+    public async Task An_influxql_regex_gets_an_escaped_value(string value, string stored, string expected)
+    {
+        var option = $$"""{"text":{{JsonSerializer.Serialize(value)}},"value":{{JsonSerializer.Serialize(value)}}}""";
+        var api = Api(Target("query", stored), Influx, $$"""{"name":"nic","type":"query","options":[{{option}}],"current":{{option}}}""").On("api/datasources", InfluxSources);
+
+        Assert.Equal(expected, await Sent(api, "query"));
+    }
+
+    /// <summary>The query builder keeps the regex of a tag in a field of its own.</summary>
+    [Fact]
+    public async Task An_influxql_regex_of_the_query_builder_gets_an_escaped_value()
+    {
+        var api = Api("""{"refId":"A","measurement":"win_net","tags":[{"key":"nic","operator":"=~","value":"/^$nic$/"},{"key":"nic","operator":"=","value":"$nic"}]}""",
+            Influx, """{"name":"nic","type":"custom","query":"Intel[R]","current":{}}""").On("api/datasources", InfluxSources);
+
+        await Call(api);
+
+        Assert.Equal([@"/^Intel\[R\]$/", "Intel[R]"],
+            api.Posts[0].GetProperty("queries")[0].GetProperty("tags").EnumerateArray().Select(t => t.GetProperty("value").GetString()));
+    }
+
+    /// <summary>"All" without multi-value is a list; what it looks like is known only for a regex.</summary>
+    [Fact]
+    public async Task All_values_in_an_influxql_regex_are_a_group()
+    {
+        const string nic = """{"name":"nic","type":"custom","query":"Intel[R],lo","includeAll":true,"current":{"text":"All","value":"$__all"}}""";
+
+        Assert.Equal(@"nic =~ /^(Intel\[R\]|lo)$/", await Sent(Api(Target("query", "nic =~ /^$nic$/"), Influx, nic).On("api/datasources", InfluxSources), "query"));
+
+        var outside = Api(Target("query", "nic = '$nic'"), Influx, nic).On("api/datasources", InfluxSources);
+        Assert.Contains("single value", (await Call(outside)).Queries[0].Error);
+        Assert.Empty(outside.Posts);
+    }
+
+    /// <summary>One data source type, two languages: in Flux "(srv.01)" is a text like any other.</summary>
+    [Fact]
+    public async Task Flux_gets_the_plain_value_and_influxql_a_group()
+    {
+        const string flux = """filter(fn: (r) => r.host == "$host")""";
+
+        Assert.Equal("""filter(fn: (r) => r.host == "srv.01")""", await Sent(
+            Api(Target("query", flux), """{"type":"influxdb","uid":"flux1"}""", Hosts).On("api/datasources", InfluxSources), "query"));
+        Assert.Equal(@"host =~ /^(srv\.01)$/", await Sent(
+            Api(Target("query", "host =~ /^$host$/"), Influx, Hosts).On("api/datasources", InfluxSources), "query"));
+
+        var several = Api(Target("query", flux), """{"type":"influxdb","uid":"flux1"}""", Hosts).On("api/datasources", InfluxSources);
+        Assert.Contains("single value", (await Call(several, new { host = "All" })).Queries[0].Error);
+        Assert.Empty(several.Posts);
+    }
+
+    /// <summary>With a backslash in it the name of a field is another name, and no document has it.</summary>
+    [Fact]
+    public async Task Elasticsearch_field_names_are_not_escaped()
+    {
+        const string target = """
+            {"refId":"A","query":"host:$field","metrics":[{"id":"1","type":"avg","field":"$field"}],"bucketAggs":[{"id":"2","type":"terms","field":"$field"},
+             {"id":"3","type":"filters","settings":{"filters":[{"query":"disk:$field","label":""}]}}]}
+            """;
+        var api = Api(target, """{"type":"elasticsearch","uid":"es1"}""", """{"name":"field","type":"custom","query":"app/load-1","current":{}}""");
+
+        await Call(api);
+
+        var sent = api.Posts[0].GetProperty("queries")[0];
+        Assert.Equal(@"host:app\/load\-1", sent.GetProperty("query").GetString());
+        Assert.Equal("app/load-1", sent.GetProperty("metrics")[0].GetProperty("field").GetString());
+        Assert.Equal("app/load-1", sent.GetProperty("bucketAggs")[0].GetProperty("field").GetString());
+        Assert.Equal(@"disk:app\/load\-1", sent.GetProperty("bucketAggs")[1].GetProperty("settings").GetProperty("filters")[0].GetProperty("query").GetString());
+
+        var several = Api(target, """{"type":"elasticsearch","uid":"es1"}""", """{"name":"field","type":"custom","multi":true,"query":"a,b","current":{"text":["a","b"],"value":["a","b"]}}""");
+        Assert.Contains("single value", (await Call(several)).Queries[0].Error);
+        Assert.Empty(several.Posts);
+    }
+
+    [Fact]
+    public async Task Both_sides_of_a_kql_join_are_not_variables()
+    {
+        const string join = "Perf | join kind=inner (Heartbeat) on $left.Computer == $right.Computer";
+
+        foreach (var type in new[] { "grafana-azure-monitor-datasource", "grafana-azure-data-explorer-datasource" })
+            Assert.Equal(join, await Sent(Api(Target("query", join), $$"""{"type":"{{type}}","uid":"az"}"""), "query"));
+
+        var sql = Api(Target("rawSql", "SELECT '$left'"), Sql);
+        Assert.Contains("$left (not defined", (await Call(sql)).Queries[0].Error);
+        Assert.Empty(sql.Posts);
     }
 
     // ---- injection ----
@@ -478,6 +617,39 @@ public class GrafanaPanelDataTests
         Assert.Equal(uid, api.Posts[0].GetProperty("queries")[0].GetProperty("datasource").GetProperty("uid").GetString());
         Assert.Equal(uid == "pa", result.Notes.Any(n => n.Contains("'alpha Prom' was used", StringComparison.Ordinal)));
     }
+
+    /// <summary>Grafana queries the first of several selected sources too. The others must not pass for healthy or empty.</summary>
+    [Theory]
+    [InlineData("""{"text":["Prometheus","Prometheus DR"],"value":["prom1","prom2"]}""", false)]
+    [InlineData("""{"text":["All"],"value":["$__all"]}""", false)]
+    [InlineData("""{"text":"Prometheus DR","value":"prom2"}""", true)]
+    public async Task Of_several_data_sources_one_is_queried_and_the_others_are_named(string current, bool pass)
+    {
+        var api = Api(Target("expr", "up == 0"), """{"type":"prometheus","uid":"${ds}"}""", SeveralSources(current), ""","repeat":"ds" """);
+
+        var result = await Call(api, pass ? new { ds = new[] { "prom1", "Prometheus DR" } } : null);
+
+        Assert.Equal("prom1", Assert.Single(Assert.Single(api.Posts).GetProperty("queries").EnumerateArray()).GetProperty("datasource").GetProperty("uid").GetString());
+        Assert.Equal("prom1", result.Variables["ds"]);
+        Assert.EndsWith("only 'Prometheus' was used for the data source selection. For the others call again with each of: Prometheus DR.", Assert.Single(result.Notes));
+    }
+
+    /// <summary>The dashboard was made elsewhere, or saved the same source by name.</summary>
+    [Fact]
+    public async Task All_with_one_existing_data_source_is_that_source()
+    {
+        var api = Api(Target("expr", "up"), "\"$ds\"", SeveralSources("""{"text":"All","value":"$__all"}""", "/^Prometheus$/"));
+
+        var result = await Call(api);
+
+        Assert.Equal("prom1", api.Posts[0].GetProperty("queries")[0].GetProperty("datasource").GetProperty("uid").GetString());
+        Assert.Empty(result.Notes);
+    }
+
+    private static string SeveralSources(string current, string filter = "") => $$"""
+        {"name":"ds","type":"datasource","query":"prometheus","regex":"{{filter}}","multi":true,"includeAll":true,"current":{{current}},
+         "options":[{"text":"Prometheus","value":"Prometheus"},{"text":"Elsewhere","value":"PBFA97CFB590B2093"}]}
+        """;
 
     [Fact]
     public async Task A_free_text_variable_cannot_choose_the_data_source()
@@ -834,6 +1006,55 @@ public class GrafanaPanelDataTests
         Assert.Equal((0, 4), (second.Count, second.Missing));
         Assert.Null(second.Avg);
         JsonSerializer.Serialize(result); // NaN or infinity would throw here
+    }
+
+    private static string Frames(string refId, long? interval) => $$$"""
+        "{{{refId}}}":{"status":200,"frames":[{"schema":{"fields":[{"name":"Time","type":"time","config":{{{{(interval is null ? "" : $"\"interval\":{interval}")}}}}},{"name":"Value","type":"number"}]},"data":{"values":[[1767312000000],[60]]}}]}
+        """;
+
+    /// <summary>
+    /// The "Min step" of a query is applied by the source, to $__interval as well. A count per
+    /// bucket read against the interval asked for would be too high or too low by a multiple.
+    /// </summary>
+    [Fact]
+    public async Task The_step_is_the_one_the_source_reports()
+    {
+        var target = Target("expr", "increase(errors_total[$__interval])", ""","interval":"1h" """);
+
+        var result = await Call(Api(target).On("api/ds/query", $$"""{"results":{ {{Frames("A", 3_600_000)}} } }"""));
+
+        Assert.Equal(3600, result.StepSeconds);
+        Assert.Empty(result.Notes);
+    }
+
+    [Fact]
+    public async Task Queries_with_different_steps_have_a_step_each()
+    {
+        const string expression = """{"refId":"C","datasource":{"type":"__expr__","uid":"__expr__"},"type":"math","expression":"$A * 2"}""";
+        var api = Api($$"""{"refId":"A","expr":"a","interval":"1h"},{"refId":"B","expr":"b"},{"refId":"D","expr":"d"},{{expression}}""");
+
+        var different = await Call(api.On("api/ds/query", $$"""{"results":{ {{Frames("A", 3_600_000)}},{{Frames("B", 15_000)}},{{Frames("C", null)}},{{Frames("D", null)}} } }"""));
+        Assert.Null(different.StepSeconds);
+        Assert.Equal("One point does not cover the same time in every query: A 3600 s, B 15 s, D 15 s.", Assert.Single(different.Notes));
+
+        // Without data there is nothing to misread, and an expression has the step of its input.
+        var same = await Call(api.On("api/ds/query", $$"""{"results":{ {{Frames("A", 3_600_000)}},"B":{"frames":[]},{{Frames("C", null)}},"D":{"frames":[]} } }"""));
+        Assert.Equal(3600, same.StepSeconds);
+        Assert.Empty(same.Notes);
+    }
+
+    /// <summary>Elasticsearch does not report its step, but a fixed one is part of the query.</summary>
+    [Theory]
+    [InlineData("1h", 3600)]
+    [InlineData("auto", 15)]
+    [InlineData("$__interval", 15)]
+    [InlineData("$bucket", 60)]
+    public async Task A_date_histogram_with_a_fixed_interval_has_that_step(string interval, int seconds)
+    {
+        var target = $$$"""{"refId":"A","query":"*","metrics":[{"id":"1","type":"count"}],"bucketAggs":[{"id":"3","type":"terms","settings":{"size":"10"}},{"id":"2","type":"date_histogram","settings":{"interval":"{{{interval}}}"}}]}""";
+        var api = Api(target, """{"type":"elasticsearch","uid":"es1"}""", """{"name":"bucket","type":"custom","query":"1m,1h","current":{}}""");
+
+        Assert.Equal(seconds, (await Call(api.On("api/ds/query", $$"""{"results":{ {{Frames("A", null)}} } }"""))).StepSeconds);
     }
 
     [Fact]

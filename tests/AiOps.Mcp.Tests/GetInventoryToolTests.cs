@@ -89,6 +89,25 @@ public class GetInventoryToolTests
     }
 
     [Fact]
+    public async Task Ports_without_process_names_are_partial()
+    {
+        Respond(c => c.CommandName == FleetCommands.GetProcess
+            ? new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Unreachable, TimedOut = true, Error = "No response within 30 s" }
+            : new ServerCallResult
+            {
+                Server = "srv1",
+                Status = ServerCallStatus.Ok,
+                Output = [PSObject.AsPSObject(new { LocalAddress = "::", LocalPort = 8443, OwningProcess = 4711 })],
+            });
+
+        var result = await Call(sections: ["ports"]);
+
+        Assert.Equal("partial", result.Status);
+        Assert.Equal("no process names: No response within 30 s", result.SectionErrors!["ports"]);
+        Assert.Equal((8443, 4711, null), Assert.Single(result.Snapshot.Ports!.Select(p => (p.Port, p.Pid, p.ProcessName))));
+    }
+
+    [Fact]
     public async Task Truncated_sections_are_reported()
     {
         Respond(_ => new ServerCallResult

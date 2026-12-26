@@ -119,17 +119,22 @@ public static partial class CounterCatalog
             : $@"\{localObject}({instance})\{localCounter}";
     }
 
+    /// <summary>PDH_MAX_COUNTER_NAME</summary>
+    private const int MaxNameLength = 1024;
+
     /// <summary>
     /// Parses a Perflib "Counter" REG_MULTI_SZ (alternating index/name pairs) into an
-    /// index→name map, e.g. from HKLM:\...\Perflib\CurrentLanguage.
+    /// index→name map, e.g. from HKLM:\...\Perflib\CurrentLanguage. The names become patterns for
+    /// the paths a server returns, so one that would make the matching slow is left out.
     /// </summary>
     public static IReadOnlyDictionary<int, string> ParsePerflibTable(IReadOnlyList<string> multiSz)
     {
         var map = new Dictionary<int, string>();
         for (var i = 0; i + 1 < multiSz.Count; i += 2)
         {
-            if (int.TryParse(multiSz[i], out var index) && !map.ContainsKey(index))
-                map[index] = multiSz[i + 1];
+            var name = multiSz[i + 1];
+            if (int.TryParse(multiSz[i], out var index) && name.Length <= MaxNameLength && !name.Contains('*'))
+                map.TryAdd(index, name);
         }
 
         return map;

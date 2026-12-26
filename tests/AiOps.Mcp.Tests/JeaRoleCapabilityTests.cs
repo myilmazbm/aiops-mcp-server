@@ -1,5 +1,14 @@
 using System.Collections;
+using System.Globalization;
 using System.Management.Automation;
+using System.Text.Json;
+using AiOps.Mcp.Inventory;
+using AiOps.Mcp.Remoting;
+using AiOps.Mcp.Tools.GetCounters;
+using AiOps.Mcp.Tools.GetEvents;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using NSubstitute;
 
 namespace AiOps.Mcp.Tests;
 
@@ -213,8 +222,8 @@ public class JeaRoleCapabilityTests
     [Fact]
     public void Grey_agent_detection_means_not_reporting_not_merely_unhealthy()
     {
-        // A grey agent is one SCOM has stopped hearing from: the health service watcher is
-        // Uninitialized or unavailable. Selecting "anything other than Success" also swept up
+        // A grey agent is one SCOM has stopped hearing from: its watcher is Uninitialized or
+        // unavailable, or the agent itself is unavailable. Selecting "anything other than Success" also swept up
         // agents that report perfectly well but have a monitor in Warning, and the contract
         // tells the LLM those hosts are unmonitored — which makes it discard every other SCOM
         // answer about a healthy server.
@@ -308,6 +317,124 @@ public class JeaRoleCapabilityTests
             Assert.EndsWith("$", pattern, StringComparison.Ordinal);
             Assert.DoesNotContain("Winlogon", pattern, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("CurrentControlSet", pattern, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task The_shipped_role_accepts_what_the_server_sends_and_nothing_that_leads_out_of_it()
+    {
+        // Only Windows PowerShell shows what a pattern keeps out: its providers resolve '..' and read
+        // '/' as '\', and a counter path can name a host. The session is built from the shipped files
+        // in a child process, without the virtual account and the transcript; nothing is registered.
+        const string uninstall = @"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+        const string history = @"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History";
+        string[] escapingPaths =
+        [
+            @"HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+            uninstall + @"\../../../Windows NT/CurrentVersion/Winlogon",
+            uninstall + @"\../../../../../../SYSTEM/CurrentControlSet/Services/WinRM",
+            uninstall + @"\..",
+            uninstall + "\\..\n",
+            uninstall + @"\*/../../Run",
+            @"HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\..",
+            history + @"\..\..",
+            history + @"\..\*",
+            history + @"\*\..",
+            @"Cert:\LocalMachine\My\..",
+            @"Cert:\LocalMachine\My\../Root",
+        ];
+        string[] otherHosts = [@"\\127.0.0.1\Memory\Available MBytes", @"\\localhost\Memory\Available MBytes"];
+
+        var sent = await CommandsTheServerSendsAsync();
+        var escaping = new[] { FleetCommands.GetItem, FleetCommands.GetItemProperty, FleetCommands.GetChildItem }
+            .SelectMany(cmdlet => escapingPaths.Select(path => RemoteCommand.Create(cmdlet, ("Path", path))))
+            // One bad element among good ones has to be enough.
+            .Concat(otherHosts.Select(path => RemoteCommand.Create(FleetCommands.GetCounter,
+                ("Counter", new[] { @"\Memory\Available MBytes", path }))))
+            .ToList();
+
+        var refused = await RefusedByTheFleetRoleAsync([.. sent, .. escaping]);
+
+        Assert.True(!sent.Any(refused.Contains), "The role refuses what the server sends:\n" + Describe(sent.Where(refused.Contains)));
+        Assert.True(escaping.All(refused.Contains), "The role accepts:\n" + Describe(escaping.Where(c => !refused.Contains(c))));
+
+        static string Describe(IEnumerable<RemoteCommand> commands) => string.Join("\n", commands.Select(c => JsonSerializer.Serialize(c)));
+    }
+
+    /// <summary>What the typed tools and the inventory sweep send, taken from the code itself.</summary>
+    private static async Task<List<RemoteCommand>> CommandsTheServerSendsAsync()
+    {
+        var sent = new List<RemoteCommand>();
+        // One listening port: the process list is only asked for when there is one.
+        var answer = new ServerCallResult
+        {
+            Server = "srv1",
+            Status = ServerCallStatus.Ok,
+            Output = [PSObject.AsPSObject(new { LocalAddress = "0.0.0.0", LocalPort = 443, OwningProcess = 4 })],
+        };
+        var executor = Substitute.For<IRemoteExecutor>();
+        executor.InvokeAsync(default!, default!, default)
+            .ReturnsForAnyArgs(call => { sent.Add(call.Arg<RemoteCommand>()); return answer; });
+        executor.InvokeManyAsync(default!, default!, default)
+            .ReturnsForAnyArgs(call => { sent.Add(call.Arg<RemoteCommand>()); return new[] { answer }; });
+
+        await new InventoryCollector(executor).CollectAsync("srv1", InventoryCollector.AllSections, CancellationToken.None);
+        await GetCountersTool.GetCounters(
+            executor, new CounterNameTableCache(), Options.Create(new RemotingOptions()), NullLoggerFactory.Instance,
+            ["srv1"], [@"\Processor(*)\% Processor Time", @"\Memory\Available MBytes"], samples: 1);
+        await GetEventsTool.GetEvents(
+            executor, NullLoggerFactory.Instance, ["srv1"], "System", DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow, max_events: 1);
+
+        // Not vacuous: every command with a restricted path or counter has been sent.
+        Assert.All(
+            new[] { FleetCommands.GetItemProperty, FleetCommands.GetChildItem, FleetCommands.GetCounter, FleetCommands.GetWinEvent },
+            name => Assert.Contains(sent, c => c.CommandName == name));
+        return sent;
+    }
+
+    /// <summary>The commands that never ran because the session does not have them or their parameters may not have these values.</summary>
+    private static async Task<List<RemoteCommand>> RefusedByTheFleetRoleAsync(List<RemoteCommand> commands)
+    {
+        var folder = System.IO.Directory.CreateTempSubdirectory("aiops-role-").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, "commands.json"), JsonSerializer.Serialize(commands));
+            var (exitCode, output, errors) = await WindowsPowerShellProcess.RunAsync(
+                $$"""
+                $ErrorActionPreference = 'Stop'
+                $folder = '{{folder}}'
+                $null = New-Item -ItemType Directory "$folder\AIOpsJea\RoleCapabilities"
+                Copy-Item '{{LocateRepoFile(FleetRole)}}' "$folder\AIOpsJea\RoleCapabilities"
+                New-ModuleManifest "$folder\AIOpsJea\AIOpsJea.psd1"
+                $env:PSModulePath = "$folder;$env:PSModulePath"
+                Get-Content '{{LocateRepoFile(@"deploy\jea\AIOpsReader.pssc")}}' -Encoding UTF8 |
+                    Where-Object { $_ -notmatch '^ *(RunAsVirtualAccount|TranscriptDirectory) ' } | Set-Content "$folder\session.pssc" -Encoding UTF8
+                $commands = Get-Content "$folder\commands.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+
+                $session = [runspacefactory]::CreateRunspace([initialsessionstate]::CreateFromSessionConfigurationFile("$folder\session.pssc", [Func[string, bool]]{ $true }))
+                $session.Open()
+                for ($i = 0; $i -lt $commands.Count; $i++) {
+                    $shell = [powershell]::Create()
+                    $shell.Runspace = $session
+                    for ($part = $commands[$i]; $part; $part = $part.Pipe) {
+                        $null = $shell.AddCommand($part.CommandName)
+                        foreach ($parameter in $part.Parameters.PSObject.Properties) { $null = $shell.AddParameter($parameter.Name, $parameter.Value) }
+                    }
+                    try { $null = $shell.Invoke() } catch {
+                        # Any other error is one of the command itself, which did run.
+                        $reason = $_.Exception.InnerException
+                        if ($reason -is [System.Management.Automation.ParameterBindingException] -or $reason -is [System.Management.Automation.CommandNotFoundException]) { $i }
+                    }
+                    $shell.Dispose()
+                }
+                """);
+
+            Assert.True(exitCode == 0 && errors.Length == 0, output + errors);
+            return output.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => commands[int.Parse(line, CultureInfo.InvariantCulture)]).ToList();
+        }
+        finally
+        {
+            System.IO.Directory.Delete(folder, recursive: true);
         }
     }
 

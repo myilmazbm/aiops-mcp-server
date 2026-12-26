@@ -45,10 +45,12 @@ public class RunReadonlyLabTests
         using var _ = pool;
 
         // The command goes through verbatim; the JEA endpoint must refuse it because
-        // Set-Service is not in the AIOpsReader role capability.
+        // Set-Service is not in the AIOpsReader role capability. Under the qualified name, because
+        // an entry with a parameter allow-list is not found under any other. The service does not
+        // exist, so a role that does allow the cmdlet fails the test without changing the server.
         var result = await RunReadonlyTool.RunReadonly(
-            executor, NullLoggerFactory.Instance, LabServer!, "Set-Service",
-            JsonSerializer.Deserialize<Dictionary<string, JsonElement>>("""{"Name":"WinRM","StartupType":"Manual"}"""));
+            executor, NullLoggerFactory.Instance, LabServer!, @"Microsoft.PowerShell.Management\Set-Service",
+            JsonSerializer.Deserialize<Dictionary<string, JsonElement>>("""{"Name":"AiOpsNoSuchService","StartupType":"Manual"}"""));
 
         Assert.Equal("error", result.Status);
         Assert.Contains("CommandNotFound", result.ErrorId ?? "");

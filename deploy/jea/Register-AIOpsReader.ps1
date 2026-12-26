@@ -41,12 +41,13 @@ $modulePath    = Join-Path $env:ProgramFiles "WindowsPowerShell\Modules\$moduleN
 $transcriptDir = 'C:\ProgramData\AIOps\Transcripts'
 $scriptRoot    = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-# The stamp names the version of this script that last ran to its end on this server. The SCCM
-# discovery script compares it, because what this script sets up (the transcript folder ACL, the
-# module) does not show which version did it. It is written as the last step, and removed first:
-# a run that stops half-way must not be covered by the stamp of an earlier one.
-$stampPath = Join-Path $modulePath 'AIOpsReader.registered'
-if (Test-Path -LiteralPath $stampPath) { Remove-Item -LiteralPath $stampPath -Force }
+# Register-PSSessionConfiguration finds out that a name does not resolve - a typing error, or no
+# domain controller that answers - only after the endpoint it replaces is gone.
+try {
+    $null = (New-Object System.Security.Principal.NTAccount($Principal)).Translate([System.Security.Principal.SecurityIdentifier])
+} catch {
+    throw "Principal '$Principal' does not resolve on this server; the endpoint was not changed. $($_.Exception.Message)"
+}
 
 # 0. WinRM service + HTTP listener (what a WinRM GPO would otherwise deliver).
 #    Never Enable-PSRemoting / Set-WSManQuickConfig / winrm quickconfig here: those create
@@ -71,12 +72,29 @@ if ($EnsureWinRm) {
 #    inheritance disabled, nothing for Users. The session itself runs under a virtual account,
 #    which is a member of the local Administrators group, so it can still write transcripts.
 #    Idempotent: the DACL is rewritten from scratch on every run (SCCM re-evaluates).
-if (-not (Test-Path $transcriptDir)) {
-    New-Item -ItemType Directory -Path $transcriptDir -Force | Out-Null
+#    C:\ProgramData lets every local user create folders, and the owner of a folder can always change
+#    its ACL back. A folder that somebody else prepared, or a link to one, is therefore refused, not
+#    repaired: what is already in it would keep its own rights. Where Windows makes an administrator
+#    the personal owner of what he creates, two more owners are fine: the account running this
+#    script, and the owner of the module folder. Only an administrator can have created that one
+#    below Program Files, and an endpoint he registered must stay updatable by others.
+$trustedOwners = @('S-1-5-18', 'S-1-5-32-544', [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+$ownerOnly     = [System.Security.AccessControl.AccessControlSections]::Owner
+if (Test-Path -LiteralPath $modulePath) {
+    $trustedOwners += (Get-Item -LiteralPath $modulePath -Force).GetAccessControl($ownerOnly).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+}
+foreach ($dir in @((Split-Path -Parent $transcriptDir), $transcriptDir)) {
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+    $item  = Get-Item -LiteralPath $dir -Force
+    $owner = $item.GetAccessControl($ownerOnly).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $trustedOwners -notcontains $owner) {
+        throw "$dir is not a real folder owned by SYSTEM or Administrators (owner: $owner), so somebody else could read the transcripts. The endpoint was not changed. Inspect the folder, remove it with everything in it, then run this script again."
+    }
 }
 
 $transcriptAcl = New-Object System.Security.AccessControl.DirectorySecurity
 $transcriptAcl.SetAccessRuleProtection($true, $false)   # disable inheritance, drop inherited ACEs
+$transcriptAcl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
 $aclInherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
 # Well-known SIDs, not names: the fleet has localized (Turkish) Windows installations.
 foreach ($wellKnownSid in @('S-1-5-18', 'S-1-5-32-544')) {      # Local System, BUILTIN\Administrators
@@ -88,6 +106,14 @@ foreach ($wellKnownSid in @('S-1-5-18', 'S-1-5-32-544')) {      # Local System, 
         [System.Security.AccessControl.AccessControlType]::Allow)))
 }
 (Get-Item -LiteralPath $transcriptDir -Force).SetAccessControl($transcriptAcl)
+
+# The stamp names the version of this script that last ran to its end on this server. The SCCM
+# discovery script compares it, because what this script sets up (the transcript folder ACL, the
+# module) does not show which version did it. It is written as the last step, and removed before
+# the endpoint is touched: a run that stops half-way must not be covered by the stamp of an
+# earlier one.
+$stampPath = Join-Path $modulePath 'AIOpsReader.registered'
+if (Test-Path -LiteralPath $stampPath) { Remove-Item -LiteralPath $stampPath -Force }
 
 # 2. Role capability must live inside a module's RoleCapabilities folder
 $roleCapDir = Join-Path $modulePath 'RoleCapabilities'

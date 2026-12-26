@@ -40,6 +40,19 @@ public class LiteralQueryTests
     [InlineData("\"java-17-openjdk\"", "java-17-openjdk-headless", "1:17.0.9.0.9-2.el8")]
     [InlineData("\"sql server 2019\"", "Microsoft SQL Server 2019 (64-bit)", null)]
     [InlineData("\"libstdc++\"", "libstdc++6", "13.2.0-4")]
+    // Wildcards, as other tools and package managers take them.
+    [InlineData("\"openssl*\"", "openssl", "3.0.7-28.el9_4")]
+    [InlineData("\"*openssl*\"", "compat-openssl11", "1.1.1k-4.el9")]
+    [InlineData("\"openssl-*\"", "openssl", "3.0.7-28.el9_4")]
+    [InlineData("\"openssl*.x86_64\"", "openssl", "3.0.7-28.el9_4")]
+    [InlineData("\"openssl 3.x\"", "openssl", "3.0.7-28.el9_4")]
+    [InlineData("\"openssl 3.*\"", "openssl", "3.0.7-28.el9_4")]
+    [InlineData("\"openssl 3.0.*\"", "openssl", "3.0.7-28.el9_4")]
+    [InlineData("\"openssl-3.x\"", "openssl", "3.0.7-28.el9_4")]
+    [InlineData("\"openssl 1.1.1*\"", "openssl", "1.1.1k-12.el8_9")]
+    [InlineData("\"openssl-1.1.1*\"", "openssl", "1.1.10-1")]
+    [InlineData("\"port 80*\"", "port 8080/tcp nginx.service", null)]
+    [InlineData("\"openssl v3\"", "openssl", "3.0.7-28.el9_4")]
     public void Finds(string query, string name, string? version) => Assert.True(Fits(query, name, version));
 
     [Theory]
@@ -57,6 +70,10 @@ public class LiteralQueryTests
     [InlineData("which servers have log4j installed", "which", "2.21")]
     [InlineData("machines with certificates expiring soon", "ca-certificates", "2023.2")]
     [InlineData("8443'te dinleyen sunucular", "port 8443/tcp nginx.service", null)]
+    [InlineData("\"openssl 3.x\"", "openssl", "1.1.1k-12.el8_9")]
+    [InlineData("\"openssl 3.*\"", "openssl", "30.1")]
+    [InlineData("\"v8\"", "vim", "8.2.2637-20.el9")]
+    [InlineData("\"*\"", "bash", "5")]
     [InlineData("\"a\"", "a", null)]
     [InlineData("\"\"", "bash", null)]
     public void Does_not_find(string query, string name, string? version) => Assert.False(Fits(query, name, version));
@@ -89,6 +106,31 @@ public class LiteralQueryTests
 
         Assert.Equal((quoted, ignored, searchable), (parsed.Quoted, parsed.Ignored, parsed.Searchable));
     }
+
+    [Theory]
+    [InlineData("\"openssl >= 3\"", true)]
+    [InlineData("\"openssl>=3\"", true)]
+    [InlineData("\"openssl=3.0.7\"", true)]
+    [InlineData("\"openssl 3+\"", true)]
+    [InlineData("\"python3*-devel\"", true)]
+    [InlineData("\"port *443\"", true)]
+    [InlineData("\"nginx\" \"openssl < 3\"", true)]
+    [InlineData("\"*openssl*\" \"openssl 3.x\" \"openssl 1.1.1*\"", false)]
+    [InlineData("\"libstdc++\" \"notepad++ 8.6\"", false)]
+    [InlineData("is there \"openssl?\"", false)]
+    public void A_pattern_that_is_not_understood_is_known(string query, bool expected)
+        => Assert.Equal(expected, LiteralQuery.Parse(query).HasUnknownPattern);
+
+    [Theory]
+    [InlineData("\"port 161\"", true)]
+    [InlineData("\"161/udp\"", true)]
+    [InlineData("\"161\"", true)]
+    [InlineData("\"nginx\" \"UDP 161\"", true)]
+    [InlineData("\"port 8443/tcp\"", false)]
+    [InlineData("\"nginx 1.20\" \"openssl 3\" \"1.1.1\"", false)]
+    [InlineData("\"portainer\"", false)]
+    public void A_text_that_can_mean_a_udp_port_is_known(string query, bool expected)
+        => Assert.Equal(expected, LiteralQuery.Parse(query).CanMeanUdpPort);
 
     [Fact]
     public void A_text_made_of_hyphens_and_digits_costs_little()

@@ -21,6 +21,10 @@ internal sealed class GrafanaFrames(int maxSeries, bool includeSamples)
     public List<GrafanaSeriesDto> Series { get; } = [];
     public List<GrafanaTableDto> Tables { get; } = [];
     public int SeriesTotal { get; private set; }
+
+    /// <summary>Milliseconds per point by query, from the sources that report it.</summary>
+    public Dictionary<string, double> StepMs { get; } = new(StringComparer.Ordinal);
+
     public bool Truncated => _truncated;
     private bool _truncated;
 
@@ -43,6 +47,8 @@ internal sealed class GrafanaFrames(int maxSeries, bool includeSamples)
 
         var frameName = schema.Str("name");
         var times = fields.Where(f => f.Type == "time").ToList();
+        if (times.Count > 0 && times[0].Json.Prop("config")?.Prop("interval") is { ValueKind: JsonValueKind.Number } step && step.TryGetDouble(out var ms) && ms > 0)
+            StepMs[refId] = ms;
         var numbers = fields.Where(f => f.Type == "number").ToList();
         var others = fields.Count - times.Count - numbers.Count;
         // Sources that know they return series declare a frame type or attach labels.

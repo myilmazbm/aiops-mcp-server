@@ -192,6 +192,13 @@ public sealed class SshLinuxExecutor(IOptions<LinuxOptions> options, ILogger<Ssh
             return $"Host key verification failed: {reason}";
         if (stderr.Contains("UNPROTECTED PRIVATE KEY FILE", StringComparison.Ordinal))
             return "Authentication failed: ssh ignores Linux:IdentityFile because other accounts can read it. Allow only the service account, SYSTEM and Administrators.";
+        // The refusal by the server, which is what reason holds, is only the consequence.
+        if (lines.FirstOrDefault(l => l.StartsWith("Load key ", StringComparison.Ordinal)) is { } unusable)
+        {
+            var cause = TextUtil.Truncate(unusable[(unusable.LastIndexOf('"') + 1)..].TrimStart(':', ' '), 300);
+            return $"Authentication failed: ssh cannot use Linux:IdentityFile on the MCP host ({cause}). Check that the service account can read it.";
+        }
+
         if (stderr.Contains("Permission denied", StringComparison.Ordinal))
             return $"Authentication failed: {reason}";
         // The Windows client is silent at this log level when the port is closed.

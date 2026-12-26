@@ -48,7 +48,7 @@ public static class GetEventsTool
         var command = RemoteCommand.Create(
             FleetCommands.GetWinEvent,
             ("FilterXml", filterXml),
-            ("MaxEvents", maxEvents),
+            ("MaxEvents", maxEvents + 1), // one extra, to see that there are more
             ("ErrorAction", "Stop"));
 
         var stopwatch = Stopwatch.StartNew();
@@ -82,6 +82,7 @@ public static class GetEventsTool
         {
             Server = call.Server,
             Status = "ok",
+            Truncated = call.Output.Count > maxEvents,
             // Client-side backstop for the mandatory cap: the target's -MaxEvents bounds it,
             // but the MCP side must never map an unbounded stream into the LLM context.
             Events = call.Output.Take(maxEvents).Select(MapEvent).ToList(),

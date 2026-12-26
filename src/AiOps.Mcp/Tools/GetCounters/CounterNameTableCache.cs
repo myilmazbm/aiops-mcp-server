@@ -85,7 +85,8 @@ public sealed class CounterNameTableCache
         if (_tables.Count <= MaxCachedServers)
             return;
 
-        foreach (var server in _lastUsed.OrderBy(kv => kv.Value)
+        // ToArray is a snapshot. LINQ would copy the dictionary while other fetches change it, and throw.
+        foreach (var server in _lastUsed.ToArray().OrderBy(kv => kv.Value)
                      .Take(_tables.Count - MaxCachedServers)
                      .Select(kv => kv.Key)
                      .ToList())

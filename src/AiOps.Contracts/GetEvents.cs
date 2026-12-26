@@ -10,6 +10,9 @@ public sealed record ServerEventsResult
 
     public string? Error { get; init; }
 
+    /// <summary>True when the server had more matching events than the cap allowed; the newest are returned.</summary>
+    public bool Truncated { get; init; }
+
     public IReadOnlyList<EventRecordDto> Events { get; init; } = [];
 }
 

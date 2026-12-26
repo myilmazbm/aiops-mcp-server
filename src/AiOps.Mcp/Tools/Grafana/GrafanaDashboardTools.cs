@@ -299,7 +299,7 @@ public static class GrafanaDashboardTools
             Error = outcomes.Count == 0
                 ? "All queries of the panel are hidden."
                 : outcomes.Find(o => o.Error is not null) is { } failed ? $"Query {failed.RefId}: {failed.Error}" : null,
-            StepSeconds = replies.Count > 0 ? interpolator.StepMs / 1000.0 : null,
+            StepSeconds = replies.Count > 0 ? StepSeconds(queries, outcomes, frames, interpolator.StepMs / 1000.0, notes) : null,
             Variables = interpolator.Used,
             Queries = outcomes,
             Series = frames.Series,
@@ -307,6 +307,24 @@ public static class GrafanaDashboardTools
             Tables = frames.Tables,
             Truncated = frames.Truncated || sendable.Count > MaxQueries,
         };
+    }
+
+    /// <summary>
+    /// Seconds one point covers. The source knows best: a query can have a minimum step of its own,
+    /// which the source applies to $__interval too. Null when the queries differ. An expression has
+    /// the step of its inputs, and where there is no data there is nothing to misread.
+    /// </summary>
+    private static double? StepSeconds(
+        List<GrafanaPanelQuery> queries, List<GrafanaQueryOutcomeDto> outcomes, GrafanaFrames frames, double requested, List<string> notes)
+    {
+        var steps = queries.Where(q => !q.IsExpression && outcomes.Exists(o => o.RefId == q.RefId && o.Status == "ok"))
+            .Select(q => (q.RefId, Seconds: frames.StepMs.GetValueOrDefault(q.RefId, q.StepMs) / 1000.0)).ToList();
+        if (steps.DistinctBy(s => s.Seconds).Count() <= 1)
+            return steps.Count > 0 ? steps[0].Seconds : requested;
+
+        notes.Add("One point does not cover the same time in every query: " +
+            $"{string.Join(", ", steps.Select(s => string.Create(CultureInfo.InvariantCulture, $"{s.RefId} {s.Seconds} s")))}.");
+        return null;
     }
 
     private static void AddPanelNotes(
@@ -317,8 +335,9 @@ public static class GrafanaDashboardTools
             notes.Add($"The panel post-processes these results in the browser ({string.Join(", ", transformations.Distinct().Take(10))}); that was not applied.");
         if (panel.Str("timeFrom") is not null || panel.Str("timeShift") is not null)
             notes.Add($"The panel has its own time range (timeFrom={panel.Str("timeFrom")}, timeShift={panel.Str("timeShift")}); the requested window was used instead.");
-        if (!string.IsNullOrEmpty(panel.Str("repeat")))
-            notes.Add($"Grafana draws this panel once per value of '{panel.Str("repeat")}'; here all selected values are queried together.");
+        // Only one data source is queried; the interpolator says which.
+        if (panel.Str("repeat") is { Length: > 0 } repeat && !dashboard.Variables.Any(v => v.Name == repeat && v.Type == "datasource"))
+            notes.Add($"Grafana draws this panel once per value of '{repeat}'; here all selected values are queried together.");
         if (dashboard.Variables.Where(v => v.Type == "adhoc" && v.HasFilters).Select(v => v.Name).ToList() is { Count: > 0 } filters)
             notes.Add($"Saved ad hoc filters were not applied: {string.Join(", ", filters)}.");
         if (variables?.Keys.Where(k => !interpolator.Used.ContainsKey(k)).ToList() is { Count: > 0 } unused)

@@ -21,6 +21,7 @@ public class GetCountersToolTests
         public string Path { get; init; } = "";
         public double CookedValue { get; init; }
         public DateTime Timestamp { get; init; }
+        public uint Status { get; init; }
     }
 
     private sealed class FakeRegistryValue
@@ -527,5 +528,95 @@ public class GetCountersToolTests
 
         Assert.Equal(GetCountersTool.MaxSeriesCeilingWithSamples, result.Results[0].Counters.Count);
         Assert.True(result.Results[0].Truncated);
+    }
+
+    // --- samples Windows could not read ---
+
+    private const string WorkingSet = @"\Process(app)\Working Set";
+    private const uint NoInstance = 0x800007D1; // PDH_CSTATUS_NO_INSTANCE: the process has ended
+
+    private static PSObject WorkingSetSample(int second, double value, uint status)
+        => PSObject.AsPSObject(new FakeSample
+        {
+            Path = @"\\srv1\process(app)\working set",
+            CookedValue = value,
+            Timestamp = new DateTime(2026, 7, 6, 10, 0, second),
+            Status = status,
+        });
+
+    [Fact]
+    public async Task Samples_that_windows_marks_invalid_are_not_counted_as_zero()
+    {
+        SetupServer("srv1", counterResult: new ServerCallResult
+        {
+            Server = "srv1",
+            Status = ServerCallStatus.Error,
+            Error = "not valid",
+            Output =
+            [
+                WorkingSetSample(0, 70.0, status: 0),
+                WorkingSetSample(1, 72.0, status: 1), // PDH_CSTATUS_NEW_DATA is a good sample as well
+                WorkingSetSample(2, 0.0, NoInstance),
+                WorkingSetSample(3, 0.0, NoInstance),
+            ],
+        });
+
+        var result = await Call(paths: [WorkingSet], includeSamples: true);
+
+        var server = Assert.Single(result.Results);
+        Assert.Equal("partial", server.Status);
+        Assert.Equal("not valid", server.Error);
+        var stats = Assert.Single(server.Counters);
+        Assert.Equal(70.0, stats.Min);
+        Assert.Equal(71.0, stats.Avg);
+        Assert.Equal(72.0, stats.Last);
+        Assert.Equal(2, stats.SampleCount);
+        Assert.Equal(2, stats.Samples!.Count);
+    }
+
+    [Theory]
+    [InlineData(true, "partial")]
+    [InlineData(false, "error")]
+    public async Task A_path_with_only_invalid_samples_is_named_as_missing(bool otherPathHasData, string status)
+    {
+        SetupServer("srv1", counterResult: new ServerCallResult
+        {
+            Server = "srv1",
+            Status = ServerCallStatus.Error,
+            Error = "not valid",
+            Output =
+            [
+                WorkingSetSample(0, 0.0, NoInstance),
+                .. otherPathHasData ? Samples(new DateTime(2026, 7, 6, 10, 0, 0), (@"\\srv1\processor(_total)\% processor time", 5.0)) : [],
+            ],
+        });
+
+        var result = await Call(paths: [WorkingSet, EnglishCpuPath]);
+
+        var server = Assert.Single(result.Results);
+        Assert.Equal(status, server.Status);
+        Assert.DoesNotContain(server.Counters, c => c.Path == WorkingSet);
+        Assert.Contains("not valid", server.Error);
+        Assert.Contains(WorkingSet, server.Error);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the localized name, which becomes part of the pattern, is text from the server as well
+    public async Task Names_made_up_by_the_server_cannot_keep_a_core_busy(bool alsoInTheTable)
+    {
+        // No timeout covers the matching: it starts when the answer has arrived.
+        var path = @"\\srv1\process(" + string.Concat(Enumerable.Repeat(@")\", 500_000)) + "\nx";
+        SetupServer(
+            "srv1",
+            perflibTable: ["230", alsoInTheTable ? new string('*', 500_000) : "Process", "180", "Working Set"],
+            counterResult: new ServerCallResult
+            {
+                Server = "srv1",
+                Status = ServerCallStatus.Ok,
+                Output = Samples(new DateTime(2026, 7, 6, 10, 0, 0), (path, 1.0)),
+            });
+
+        await Task.Run(() => Call(paths: [@"\Process(*)\*", @"\Process(*)\Working Set"])).WaitAsync(TimeSpan.FromSeconds(10));
     }
 }
