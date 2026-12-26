@@ -14,7 +14,7 @@ public static class ResolveServersTool
     public const int MaxResults = 500;
 
     [McpServerTool(Name = "resolve_servers", ReadOnly = true)]
-    [Description("Resolves fleet servers from Active Directory. The filter is either a name pattern ('SQL*', 'web' — no wildcard means contains-match) or an OU distinguished name ('OU=Databases,DC=contoso,DC=local'). Returns server-OS computer accounts only, capped at 500.")]
+    [Description("Resolves fleet servers from Active Directory. The filter is either a name pattern ('SQL*', 'web' — no wildcard means contains-match) or an OU distinguished name ('OU=Databases,DC=contoso,DC=local'). Returns enabled server-OS computer accounts only, capped at 500.")]
     public static async Task<ResolveServersResult> ResolveServers(
         IDirectoryGateway directory,
         ILoggerFactory loggerFactory,

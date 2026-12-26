@@ -18,10 +18,10 @@ User or alert → LLM → MCP server (this repo) → JEA over WinRM → Windows 
 
 | Tool | Purpose |
 |---|---|
-| `resolve_servers` | Find servers in Active Directory by name pattern or OU (domain controllers excluded) |
+| `resolve_servers` | Find servers in Active Directory by name pattern or OU (domain controllers and disabled accounts excluded) |
 | `get_events` | Windows event logs, filtered on the target with `Get-WinEvent -FilterXml` |
 | `get_counters` | Performance counters as min/max/avg/last, locale-independent |
-| `get_inventory` | Services, software, listening ports, GPOs, hotfixes, certificates, scheduled tasks |
+| `get_inventory` | Services, software, listening TCP ports, GPOs, hotfixes, certificates, scheduled tasks |
 | `search_inventory` | Semantic search across the fleet's inventory snapshots (optional: Qdrant + embeddings). With Linux servers configured it covers them too, and finds a quoted name such as `"openssl 1.1.1"` literally in the stored snapshots |
 | `run_readonly` | One allow-listed cmdlet on a server's JEA endpoint |
 | `get_scom_*` (7 tools) | Alerts, health, performance history, discovered inventory, alert root cause, monitor state changes and the health of monitoring itself, read from System Center Operations Manager (optional) |
@@ -29,7 +29,8 @@ User or alert → LLM → MCP server (this repo) → JEA over WinRM → Windows 
 | `get_zabbix_*` (4 tools) | Zabbix 6.0 or later: open problems and their cause, host reachability, item history as min/avg/max/last (optional) |
 | `get_grafana_alerts`, `search_grafana_dashboards`, `get_grafana_dashboard`, `get_grafana_panel_data` | Grafana 10 or later: current alerts, dashboards, and the data behind a panel, using only the queries stored in it (optional) |
 
-Tools of an integration that is not configured are not offered to the LLM.
+Linux, Zabbix and Grafana tools are offered to the LLM only when that integration is configured.
+The SCOM tools and `search_inventory` are always listed, and say so when they are not configured.
 
 It can also take alerts from SCOM, Zabbix and Grafana and pass each new one, in one common shape, to
 the service that starts the LLM (optional, see

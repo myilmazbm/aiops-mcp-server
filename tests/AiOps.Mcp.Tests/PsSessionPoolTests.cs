@@ -509,4 +509,15 @@ public sealed class PsSessionPoolTests : IDisposable
 
         Assert.NotEqual(RunspaceState.Opened, first.RunspaceStateInfo.State);
     }
+
+    [Fact]
+    public void A_runspace_that_does_not_open_is_disposed()
+    {
+        using var runspace = RunspaceFactory.CreateRunspace();
+        runspace.Open(); // so that the next Open fails, without a network
+
+        Assert.Throws<InvalidRunspaceStateException>(() => WsmanRunspaceConnector.Open(runspace));
+
+        Assert.Equal(RunspaceState.Closed, runspace.RunspaceStateInfo.State);
+    }
 }

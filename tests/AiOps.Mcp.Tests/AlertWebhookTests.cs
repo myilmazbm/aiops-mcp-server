@@ -32,6 +32,16 @@ public class AlertWebhookTests
     }
 
     [Fact]
+    public async Task A_byte_order_mark_does_not_cost_the_alert()
+    {
+        // Windows PowerShell 5.1 starts every file it writes as UTF-8 with one.
+        var (status, _, queued) = await _scom.PostAsync([.. Encoding.UTF8.GetPreamble(), .. """{"alertName":"Disk full"}"""u8]);
+
+        Assert.Equal(202, status);
+        Assert.Equal("Disk full", Assert.Single(queued).Name);
+    }
+
+    [Fact]
     public async Task Half_a_surrogate_pair_is_a_bad_request()
     {
         var (status, answer, queued) = await _scom.PostAsync("""{"alertName":"x \ud800"}""");

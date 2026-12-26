@@ -46,6 +46,30 @@ public class ScomAlertNormalizerTests
         Assert.Equal("specific", alert!.Name);
     }
 
+    [Theory]
+    [InlineData("srv01.contoso.local", """{"monitoringObjectDisplayName":"C:","monitoringObjectPath":"srv01.contoso.local","netbiosComputerName":"SRV01"}""")]
+    [InlineData("sql01.contoso.local", """{"monitoringObjectDisplayName":"SQL01\\MSSQLSERVER","monitoringObjectPath":"sql01.contoso.local;MSSQLSERVER"}""")]
+    [InlineData("SQL01", """{"monitoringObjectDisplayName":"1","monitoringObjectPath":"","netbiosComputerName":"SQL01"}""")]
+    [InlineData("srv01", """{"monitoringObjectDisplayName":"C:","computer":"srv01","monitoringObjectPath":"srv02.contoso.local"}""")]
+    // A computer that is watched from elsewhere: the path starts with the watching group, and the
+    // NetBIOS name is that of the computer which raised the alert.
+    [InlineData("srv01.contoso.local", """{"monitoringObjectDisplayName":"srv01.contoso.local","monitoringObjectPath":"Microsoft.SystemCenter.AgentWatchersGroup","netbiosComputerName":"SCOM01"}""")]
+    [InlineData("SRV01", """{"monitoringObjectDisplayName":"SRV01","monitoringObjectPath":"Microsoft.SystemCenter.AgentWatchersGroup","netbiosComputerName":"SCOM01"}""")]
+    [InlineData("192.0.2.7", """{"monitoringObjectDisplayName":"192.0.2.7","monitoringObjectPath":"scom01.contoso.local"}""")]
+    // Zones, web sites and databases can be named like a host; so can a group of another management pack.
+    [InlineData("dns01.contoso.local", """{"monitoringObjectDisplayName":"contoso.local","monitoringObjectPath":"dns01.contoso.local"}""")]
+    [InlineData("web01.contoso.local", """{"monitoringObjectDisplayName":"www.contoso.com","monitoringObjectPath":"web01.contoso.local;IIS"}""")]
+    [InlineData("sql01.contoso.local", """{"monitoringObjectDisplayName":"Contoso.Sales","monitoringObjectPath":"sql01.contoso.local;MSSQLSERVER","netbiosComputerName":"SQL01"}""")]
+    [InlineData("srv01.contoso.local", """{"monitoringObjectDisplayName":"srv01.contoso.local","monitoringObjectPath":"Contoso.Monitoring.WatchersGroup","netbiosComputerName":"SCOM01"}""")]
+    [InlineData("C:", """{"monitoringObjectDisplayName":"C:"}""")]
+    [InlineData(null, """{"monitoringObjectPath":"Microsoft.SystemCenter.AgentWatchersGroup"}""")]
+    public void The_server_is_the_computer_and_not_the_object_on_it(string? expected, string fields)
+    {
+        var (alert, _) = Normalize("""{"name":"x",""" + fields[1..]);
+
+        Assert.Equal(expected, alert!.Server);
+    }
+
     [Fact]
     public void Missing_alert_id_gets_a_generated_one()
     {
@@ -112,6 +136,9 @@ public class ScomAlertNormalizerTests
     [Theory]
     [InlineData("not a date")]
     [InlineData("")]
+    // Dotted, but not a known form: better no time than one with day and month swapped.
+    [InlineData("03.07.2026 14:05:22.123")]
+    [InlineData("3.7.26 14:05:22")]
     public void Unparseable_time_raised_becomes_null(string raw)
     {
         var (alert, _) = Normalize($$"""{"name":"x","timeRaised":"{{raw}}"}""");
@@ -136,6 +163,9 @@ public class ScomAlertNormalizerTests
     [InlineData("03.07.2026 14:05:22", 2026, 7, 3, 14, 5, 22)]
     [InlineData("25.07.2026 09:00:00", 2026, 7, 25, 9, 0, 0)] // day>12: previously dropped to null
     [InlineData("03.07.2026", 2026, 7, 3, 0, 0, 0)]
+    // The short date of tr-TR is d.MM.yyyy: no leading zero on the first nine days of a month.
+    [InlineData("5.12.2026 09:05:03", 2026, 12, 5, 9, 5, 3)]
+    [InlineData("5.12.2026", 2026, 12, 5, 0, 0, 0)]
     public void Locale_short_date_is_local_wall_clock_time(string raw, int y, int mo, int d, int h, int mi, int s)
     {
         var (alert, _) = Normalize($$"""{"name":"x","timeRaised":"{{raw}}"}""");

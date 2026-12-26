@@ -184,6 +184,29 @@ public class GrafanaAlertsToolTests
         Assert.Contains("Empty query.", result.Notes[1]);
     }
 
+    /// <summary>
+    /// Grafana reports a paused rule like a healthy one. Before 12.1 only the missing evaluation tells,
+    /// and an answer without either field says nothing about it.
+    /// </summary>
+    [Theory]
+    [InlineData("\"isPaused\":true,\"type\":\"alerting\"", true)]
+    [InlineData("\"lastEvaluation\":\"0001-01-01T00:00:00Z\",\"type\":\"alerting\"", true)]
+    [InlineData("\"isPaused\":false,\"lastEvaluation\":\"2026-01-02T03:04:05Z\",\"type\":\"alerting\"", false)]
+    [InlineData("\"isPaused\":true,\"lastEvaluation\":\"0001-01-01T00:00:00Z\",\"type\":\"recording\"", false)]
+    [InlineData("\"type\":\"alerting\"", false)]
+    public async Task A_paused_rule_is_named(string fields, bool noted)
+    {
+        var rules = $$"""{"data":{"groups":[{"name":"g","file":"F","rules":[{"name":"Disk full","state":"inactive","health":"ok","alerts":[],{{fields}} } ] } ] } }""";
+
+        foreach (var state in new[] { null, "firing" })
+        {
+            var result = await Call(Filtered(rules, NoRules), state, "disk");
+            Assert.Equal("ok", result.Status);
+            Assert.Empty(result.Alerts);
+            Assert.Equal(noted ? ["1 rule(s) are paused or have not been evaluated yet, so they cannot alert: Disk full."] : [], result.Notes);
+        }
+    }
+
     /// <summary>One answer for requests with a state filter and another for those without.</summary>
     private static FakeGrafana Filtered(string all, string filtered)
         => new FakeGrafana().On(Rules, all).On($"{Rules}?includeInternalLabels=true&limit_alerts=500&state=", filtered);

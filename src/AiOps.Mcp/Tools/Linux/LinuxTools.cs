@@ -49,7 +49,7 @@ public static class LinuxTools
     }
 
     [McpServerTool(Name = "get_linux_logs", ReadOnly = true)]
-    [Description("Reads the systemd journal (system, service and kernel messages) of one or more Linux servers, newest entry first. Filtering runs on the target. Narrow the query with unit, priority or text before raising max_lines. truncated=true means that older matching entries were cut off: shorten the time window or add a filter. Messages are cut to 500 characters. Log files that programs write themselves, such as /var/log/nginx/access.log, are not covered.")]
+    [Description("Reads the systemd journal (system, service and kernel messages) of one or more Linux servers, newest entry first. Filtering runs on the target. Narrow the query with unit, priority or text before raising max_lines. truncated=true means that older matching entries were cut off: shorten the time window or add a filter. Entries older than the server's journal, which often starts at the last boot, are missing without notice: an empty result does not prove that nothing was logged. Messages are cut to 500 characters. Log files that programs write themselves, such as /var/log/nginx/access.log, are not covered.")]
     public static async Task<GetLinuxLogsResult> GetLinuxLogs(
         ILinuxExecutor executor,
         IOptions<LinuxOptions> options,

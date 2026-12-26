@@ -108,6 +108,7 @@ public sealed record ZabbixProblemDetailDto
     /// <summary>
     /// Triggers this one depends on. One of them in problem state is the more likely cause. Zabbix
     /// leaves out those on hosts the API account may not see, so an empty list does not rule one out.
+    /// Those that are disabled, or whose host or item is, are left out as well.
     /// </summary>
     public IReadOnlyList<ZabbixDependencyDto> DependsOn { get; init; } = [];
 

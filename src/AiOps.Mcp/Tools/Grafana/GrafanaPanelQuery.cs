@@ -9,6 +9,16 @@ internal sealed record GrafanaPanelQuery(string RefId, string? DatasourceType, b
 {
     public const int MaxTextLength = 300;
 
+    /// <summary>
+    /// Milliseconds per point a query that was sent asks for. In Elasticsearch the interval of the
+    /// date histogram decides, unless it is "auto".
+    /// </summary>
+    public long StepMs
+        => (Body?["bucketAggs"] as JsonArray)?.OfType<JsonObject>()
+            .Where(a => a["type"]?.ToString() == "date_histogram")
+            .Select(a => GrafanaInterval.Parse((a["settings"] as JsonObject)?["interval"]?.ToString()))
+            .FirstOrDefault(ms => ms > 0) is > 0 and var ms ? ms : Body!["intervalMs"]!.GetValue<long>();
+
     /// <summary>Where the common data sources keep the query text.</summary>
     private static readonly string[] TextFields = ["expr", "rawSql", "query", "target", "queryText", "rawQueryText"];
 
@@ -91,7 +101,7 @@ internal sealed record GrafanaPanelQuery(string RefId, string? DatasourceType, b
 
             if (!isExpression)
                 interpolator.StepMs = GrafanaInterval.Step(window, maxDataPoints, minimum ?? (mixed ? 0 : source.MinIntervalMs));
-            var context = new GrafanaQueryContext(refId, source, GrafanaQueryContext.DialectOf(source.Type)) { RefIds = refIds };
+            var context = new GrafanaQueryContext(refId, source, source.Dialect) { RefIds = refIds };
             var body = JsonNode.Parse(json.GetRawText())!.AsObject();
             foreach (var field in body.Select(p => p.Key).Where(k => !NotExpanded.Contains(k)).ToList())
                 body[field] = Expand(body[field], context, interpolator, field);

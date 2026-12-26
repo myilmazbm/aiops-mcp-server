@@ -122,6 +122,37 @@ public class FleetSearchToolTests
         Assert.Equal(["Servers per quoted text: \"nginx\" 1, \"log4j 2\" 0."], result.Notes!);
     }
 
+    [Theory]
+    [InlineData("\"161/udp\"", true, true)]
+    [InlineData("\"port 161\"", true, true)]
+    [InlineData("\"port 161\"", false, false)]
+    [InlineData("\"nginx 2\"", true, false)]
+    public async Task A_missing_udp_port_proves_nothing_about_windows(string query, bool windows, bool told)
+    {
+        if (!windows)
+            _windows = [];
+        Similar();
+
+        var result = await Call(query);
+
+        Assert.Equal(0, result.ServersWithMatches);
+        Assert.Equal(told, result.Notes!.Contains("UDP ports of Windows servers are not stored."));
+    }
+
+    [Fact]
+    public async Task A_comparison_that_is_taken_literally_is_told()
+    {
+        Similar();
+
+        var result = await Call("\"nginx >= 1\"");
+
+        Assert.Equal(0, result.ServersWithMatches);
+        Assert.Contains(result.Notes!, n => n.StartsWith("Comparisons", StringComparison.Ordinal));
+        var wildcard = await Call("\"nginx 1.*\"");
+        Assert.Equal(1, wildcard.ServersWithMatches);
+        Assert.Null(wildcard.Notes);
+    }
+
     [Fact]
     public async Task Text_of_a_server_never_gets_into_the_notes()
     {

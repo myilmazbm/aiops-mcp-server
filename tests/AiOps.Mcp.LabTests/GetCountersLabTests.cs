@@ -23,8 +23,14 @@ public class GetCountersLabTests
         using var pool = new PsSessionPool(new WsmanRunspaceConnector(options), options, NullLogger<PsSessionPool>.Instance);
         var executor = new JeaRemoteExecutor(pool, options, NullLogger<JeaRemoteExecutor>.Instance);
 
+        // Read on its own: without the table the tool falls back to English names, which works on an
+        // English server and hides that the table cannot be read.
+        var tables = new CounterNameTableCache();
+        var fetch = await tables.GetAsync(LabServer!, executor, CancellationToken.None);
+        Assert.True(fetch.Table?.ContainsKey(238) == true, $"no localized name of 'Processor': {fetch.FailedCall?.Error}");
+
         var result = await GetCountersTool.GetCounters(
-            executor, new CounterNameTableCache(), options, NullLoggerFactory.Instance,
+            executor, tables, options, NullLoggerFactory.Instance,
             [LabServer!], [@"\Processor(_Total)\% Processor Time"],
             samples: 3, interval: 1);
 

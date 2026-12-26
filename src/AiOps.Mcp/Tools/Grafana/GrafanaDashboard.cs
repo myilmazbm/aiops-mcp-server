@@ -231,7 +231,13 @@ internal sealed record GrafanaDataSource(string Uid, string Name, string Type, b
     /// <summary>"Min time interval" of the source: the lower limit of $__interval when the panel sets none.</summary>
     public string? MinInterval { get; init; }
 
-    public long MinIntervalMs => GrafanaInterval.Parse(MinInterval) is > 0 and var ms ? ms : GrafanaQueryContext.DialectOf(Type) switch
+    /// <summary>InfluxDB: "InfluxQL", "Flux" or "SQL".</summary>
+    public string? Version { get; init; }
+
+    /// <summary>Flux has no notation of its own for a value: Grafana inserts it as it is, unlike in InfluxQL.</summary>
+    public QueryDialect Dialect => Type == "influxdb" && Version == "Flux" ? QueryDialect.Other : GrafanaQueryContext.DialectOf(Type);
+
+    public long MinIntervalMs => GrafanaInterval.Parse(MinInterval) is > 0 and var ms ? ms : Dialect switch
     {
         QueryDialect.Sql => 60_000, // the defaults of the plugins
         QueryDialect.Prometheus => 15_000,
@@ -259,6 +265,7 @@ internal sealed class GrafanaDataSources(IReadOnlyList<GrafanaDataSource> all)
             .Select(d => new GrafanaDataSource(d.Str("uid")!, d.Str("name") ?? "", d.Str("type")!, d.Flag("isDefault"), true)
             {
                 MinInterval = d.Prop("jsonData")?.Str("timeInterval"),
+                Version = d.Prop("jsonData")?.Str("version"),
             })
             .ToList()), null);
     }

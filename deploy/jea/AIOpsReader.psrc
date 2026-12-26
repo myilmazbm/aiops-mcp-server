@@ -44,11 +44,11 @@
         }
 
         # Performance counters. -ComputerName withheld: the target is the session, never a
-        # parameter.
+        # parameter. A path that starts with two backslashes names a host as well.
         @{
             Name       = 'Microsoft.PowerShell.Diagnostics\Get-Counter'
             Parameters = @(
-                @{ Name = 'Counter' }
+                @{ Name = 'Counter'; ValidatePattern = '^\\[^\\].*$' }
                 @{ Name = 'MaxSamples' }
                 @{ Name = 'SampleInterval' }
             )
@@ -90,23 +90,25 @@
         #   HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History\*\*
         #   HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Perflib\CurrentLanguage
         #   Cert:\LocalMachine\My
+        # A subkey is a single name: the providers read '/' as a separator too and resolve '..', and
+        # either would lead from an allowed key to any other one.
         @{
             Name       = 'Microsoft.PowerShell.Management\Get-Item'
             Parameters = @(
-                @{ Name = 'Path'; ValidatePattern = '^(HKLM:\\SOFTWARE\\(WOW6432Node\\)?Microsoft\\Windows\\CurrentVersion\\Uninstall(\\[^\\]+)?|HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\History(\\[^\\]+){0,2}|HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\CurrentLanguage|Cert:\\LocalMachine\\My(\\[^\\]+)?)$' }
+                @{ Name = 'Path'; ValidatePattern = '^(HKLM:\\SOFTWARE\\(WOW6432Node\\)?Microsoft\\Windows\\CurrentVersion\\Uninstall(\\(?!\.{1,2}(\\|$))[^\\/]+)?|HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\History(\\(?!\.{1,2}(\\|$))[^\\/]+){0,2}|HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\CurrentLanguage|Cert:\\LocalMachine\\My(\\(?!\.{1,2}(\\|$))[^\\/]+)?)$' }
             )
         }
         @{
             Name       = 'Microsoft.PowerShell.Management\Get-ItemProperty'
             Parameters = @(
-                @{ Name = 'Path'; ValidatePattern = '^(HKLM:\\SOFTWARE\\(WOW6432Node\\)?Microsoft\\Windows\\CurrentVersion\\Uninstall(\\[^\\]+)?|HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\History(\\[^\\]+){0,2}|HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\CurrentLanguage|Cert:\\LocalMachine\\My(\\[^\\]+)?)$' }
+                @{ Name = 'Path'; ValidatePattern = '^(HKLM:\\SOFTWARE\\(WOW6432Node\\)?Microsoft\\Windows\\CurrentVersion\\Uninstall(\\(?!\.{1,2}(\\|$))[^\\/]+)?|HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\History(\\(?!\.{1,2}(\\|$))[^\\/]+){0,2}|HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\CurrentLanguage|Cert:\\LocalMachine\\My(\\(?!\.{1,2}(\\|$))[^\\/]+)?)$' }
                 @{ Name = 'Name' }
             )
         }
         @{
             Name       = 'Microsoft.PowerShell.Management\Get-ChildItem'
             Parameters = @(
-                @{ Name = 'Path'; ValidatePattern = '^(HKLM:\\SOFTWARE\\(WOW6432Node\\)?Microsoft\\Windows\\CurrentVersion\\Uninstall(\\[^\\]+)?|HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\History(\\[^\\]+){0,2}|HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\CurrentLanguage|Cert:\\LocalMachine\\My(\\[^\\]+)?)$' }
+                @{ Name = 'Path'; ValidatePattern = '^(HKLM:\\SOFTWARE\\(WOW6432Node\\)?Microsoft\\Windows\\CurrentVersion\\Uninstall(\\(?!\.{1,2}(\\|$))[^\\/]+)?|HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Group Policy\\History(\\(?!\.{1,2}(\\|$))[^\\/]+){0,2}|HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\CurrentLanguage|Cert:\\LocalMachine\\My(\\(?!\.{1,2}(\\|$))[^\\/]+)?)$' }
             )
         }
 

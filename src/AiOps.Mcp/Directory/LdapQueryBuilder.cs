@@ -24,6 +24,9 @@ public static partial class LdapQueryBuilder
         return (null, BuildComputerFilter(pattern));
     }
 
+    /// <summary>userAccountControl bit ACCOUNTDISABLE: usually a server taken out of service.</summary>
+    private const int AccountDisabled = 2;
+
     /// <summary>userAccountControl bit SERVER_TRUST_ACCOUNT: a writable domain controller.</summary>
     private const int ServerTrustAccount = 8192;
 
@@ -41,8 +44,10 @@ public static partial class LdapQueryBuilder
         // Server-OS computer accounts only (the fleet has no workstations), excluding domain
         // controllers: DCs are out of scope by policy — a JEA virtual account on a DC runs
         // with domain-controller privileges — so the agent must never even be offered them.
+        // A disabled account cannot authenticate, so its server would only look like an outage.
         // 1.2.840.113556.1.4.803 = LDAP_MATCHING_RULE_BIT_AND.
         return "(&(objectCategory=computer)(operatingSystem=*Server*)" +
+               $"(!(userAccountControl:1.2.840.113556.1.4.803:={AccountDisabled}))" +
                $"(!(userAccountControl:1.2.840.113556.1.4.803:={ServerTrustAccount}))" +
                $"(!(userAccountControl:1.2.840.113556.1.4.803:={PartialSecretsAccount}))" +
                $"(|(cn={escaped})(dNSHostName={escaped})))";

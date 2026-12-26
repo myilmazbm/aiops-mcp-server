@@ -57,7 +57,7 @@ public static class FleetSearchTool
                 literal = words.Searchable
                     ? await LiteralSearch.RunAsync(storedInventory, words, linuxServers, options.Value.Servers, DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false)
                     : new LiteralResult([], 0, [], [], [], []);
-                AddLiteralNotes(notes, words, literal);
+                AddLiteralNotes(notes, words, literal, options.Value.Servers.Length > 0);
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
@@ -115,7 +115,7 @@ public static class FleetSearchTool
         };
     }
 
-    private static void AddLiteralNotes(List<string> notes, LiteralQuery words, LiteralResult literal)
+    private static void AddLiteralNotes(List<string> notes, LiteralQuery words, LiteralResult literal, bool windows)
     {
         if (!words.Quoted && literal.Total == 0)
         {
@@ -132,6 +132,10 @@ public static class FleetSearchTool
             notes.Add($"Servers per quoted text: {string.Join(", ", literal.PerText.Select(t => $"\"{TextUtil.Truncate(t.Text, MaxNameLength)}\" {t.Servers}"))}.");
         if (literal.Total == 0 && words.Searchable)
             notes.Add("No stored package, service or port matches the quoted words.");
+        if (words.HasUnknownPattern)
+            notes.Add("Comparisons (<, >, =, 3+) and wildcards inside a word or before a number are not supported. Search for the name alone; matches show the version.");
+        if (windows && words.CanMeanUdpPort)
+            notes.Add("UDP ports of Windows servers are not stored.");
         AddNames("No stored inventory yet", literal.Missing);
         AddNames("Incomplete", literal.Incomplete);
         AddNames("Not refreshed for more than 2 days", literal.Stale);

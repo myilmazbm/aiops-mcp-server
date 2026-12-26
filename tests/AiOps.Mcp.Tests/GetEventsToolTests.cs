@@ -86,6 +86,29 @@ public class GetEventsToolTests
         var result = await Call(maxEvents: 10);
 
         Assert.Equal(10, result.Results[0].Events.Count);
+        Assert.True(result.Results[0].Truncated);
+    }
+
+    [Theory]
+    [InlineData(GetEventsTool.DefaultMaxEvents, false)]
+    [InlineData(GetEventsTool.DefaultMaxEvents + 1, true)]
+    public async Task More_events_than_the_cap_are_reported_as_truncated(int found, bool truncated)
+    {
+        RemoteCommand? sent = null;
+        _executor.InvokeManyAsync(Arg.Any<IReadOnlyList<string>>(), Arg.Do<RemoteCommand>(c => sent = c), Arg.Any<CancellationToken>())
+            .Returns([new ServerCallResult
+            {
+                Server = "srv1",
+                Status = ServerCallStatus.Ok,
+                Output = Enumerable.Range(0, found).Select(_ => PSObject.AsPSObject(new FakeEvent())).ToList(),
+            }]);
+
+        var result = await Call();
+
+        Assert.Equal(GetEventsTool.DefaultMaxEvents, result.Results[0].Events.Count);
+        Assert.Equal(truncated, result.Results[0].Truncated);
+        // One more than is returned, or the target would hide that there are more.
+        Assert.Equal(GetEventsTool.DefaultMaxEvents + 1, sent!.Parameters["MaxEvents"]);
     }
 
     [Fact]
@@ -98,7 +121,7 @@ public class GetEventsToolTests
         await Call(maxEvents: 999_999);
 
         Assert.NotNull(sent);
-        Assert.Equal(GetEventsTool.MaxEventsCeiling, sent!.Parameters["MaxEvents"]);
+        Assert.Equal(GetEventsTool.MaxEventsCeiling + 1, sent!.Parameters["MaxEvents"]);
     }
 
     [Fact]

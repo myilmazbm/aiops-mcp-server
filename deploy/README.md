@@ -32,7 +32,8 @@ Replace every `<placeholder>`. Steps 1–8 in order; step 5 is optional.
 .\build.ps1          # unit tests, publish, zip  ->  .\artifacts\AiOpsMcp-<version>.zip
 ```
 
-Copy the zip to the MCP host and extract it. It contains `publish\` (the application) and
+Copy the zip to the MCP host and extract it, but not into `C:\AiOpsMcp`: that is the folder it is
+installed into. It contains `publish\` (the application) and
 `deploy\` (this folder). All later commands are run from the extracted folder.
 
 ### Step 2 — Create the gMSA (domain admin)
@@ -73,7 +74,10 @@ The collation is pinned by the script; `db_ddladmin` is for the application's ow
 
 ### Step 4 — Roll out the JEA endpoint to the fleet
 
-Domain controllers never get the endpoint; both options refuse them. Registering restarts
+Domain controllers never get the endpoint; both options refuse them. Leave the SCOM management
+server out of the collection too: it gets an endpoint of its own in step 5, and registering this one
+there afterwards takes away the gMSA's right to the transcript folder, so that every `get_scom_*` tool
+fails until step 5 is repeated. Registering restarts
 WinRM once on each server (its remote sessions drop at that moment). Pick one option.
 
 **Option A — SCCM Configuration Baseline (a fleet).** Keeps every server in sync afterwards.
@@ -145,6 +149,7 @@ $p = @{
 Read-only. One `PASS` / `WARN` / `FAIL` line per check; fix every `FAIL` before continuing.
 The network checks run as you, not as the gMSA: they show that a port is open and that the
 endpoint exists, not that the gMSA is let in — step 8 shows that.
+Whether the endpoint exists is only shown to an administrator of that server; anyone else gets a `WARN`.
 
 ### Step 7 — Install (MCP host, elevated, same PowerShell window)
 
@@ -155,7 +160,7 @@ endpoint exists, not that the gMSA is let in — step 8 shows that.
 Copies the files to `C:\AiOpsMcp`, writes `appsettings.Production.json`, registers and starts
 the `AiOpsMcp` service under the gMSA, and checks that the endpoint answers on port 5100.
 
-### Step 8 — Verify
+### Step 8 — Verify (MCP host, elevated)
 
 ```powershell
 Get-Service AiOpsMcp                                                   # Running
@@ -182,7 +187,7 @@ deploy/
   Uninstall-AiOpsMcp.ps1        MCP host: remove the Windows Service
   Set-AiOpsSecret.ps1           MCP host: store a Zabbix or Grafana API token, encrypted (§11)
   New-AiOpsSshKey.ps1           MCP host: create the SSH key of the service (§10)
-  SecretFolder.ps1              shared by those two and the preflight: who may write where secrets are kept
+  SecretFolder.ps1              shared by those two, the installer and the preflight: who may write to their folders
   appsettings.Production.example.json   every setting, for reference (§2)
   jea/                          the fleet endpoint
     AIOpsReader.psrc              read-only role capability - THE security boundary
@@ -337,7 +342,10 @@ generated session configuration file is written under `Program Files`, not `%TEM
 
 **Transcripts** land in `C:\ProgramData\AIOps\Transcripts`, locked by the register script to
 SYSTEM + Administrators with inheritance disabled (the inherited ProgramData ACL would let
-any local user read full command output).
+any local user read full command output). The script refuses the folder or its parent, and leaves
+a registered endpoint as it is, when one of them is a link or belongs to anybody but SYSTEM,
+Administrators, the account that runs the script, or the owner of the `AIOpsJea` module folder:
+any local user can create folders in `C:\ProgramData`, and their owner could open them again.
 
 **How `Install-JeaEndpoint.ps1` survives the WinRM restart.** Registering restarts WinRM and
 kills the session that started it, so the registration runs as a one-shot scheduled task under
@@ -352,7 +360,8 @@ Log on the target: `C:\ProgramData\AIOps\Deploy\Install-JeaEndpoint.log`.
 Enables the seven `get_scom_*` tools — alerts, health, historical performance, discovered
 inventory, alert root cause, monitor state changes and the health of monitoring itself.
 Everything SCOM monitors, including domain controllers (otherwise out of scope), becomes
-readable through the SDK. Not part of the fleet baseline: one host, registered once.
+readable through the SDK. Not part of the fleet baseline: one host, registered by hand, and again
+when an upgrade brings changed files in `deploy\jea\scom` (§5).
 
 This role runs as the caller (not a virtual account) because SCOM authorizes by SCOM user
 role; hence the gMSA must be in "Read-Only Operators". No raw cmdlet is visible: the caller
@@ -367,18 +376,39 @@ separate row in §6 — row 1 does not cover it.
 ## 5. MCP host: install, upgrade, rollback
 
 `Install-AiOpsMcp.ps1` stops the service, copies the files, writes or merges
-`appsettings.Production.json`, grants the gMSA modify rights on the install directory (logs),
+`appsettings.Production.json`, closes the install directory to everyone but SYSTEM and Administrators
+(what you granted on the folder itself stays), grants the gMSA read access to it and modify rights on its
+`logs` folder only,
 registers the `AiOpsMcp` service (automatic start, restart on failure), starts it and sends
-one MCP `initialize` request to the loopback address.
+one MCP `initialize` request to the loopback address, or to the IP address in `Urls`.
+
+**The install directory** has to be new, empty or an earlier installation: everything in it except `logs`
+and `appsettings.Production.json` is replaced by the package. Any other folder is refused before anything
+is changed, and so is one that belongs to somebody other than SYSTEM, Administrators or you, because its
+owner could still exchange the program.
 
 **Upgrade**: build a new package, extract it on the host, re-run the installer with the same
 parameters. Configuration and logs are kept. The previous installation is copied aside before
 the files are replaced; a failed copy is rolled back from it and the service is restarted.
 An `appsettings.Production.json` that is not JSON in UTF-8 is refused before anything is changed; Windows
 PowerShell 5.1 also refuses comments and trailing commas in it, which the service itself accepts.
+Also refused is `Mcp:AllowedClientIps` or `Alerts:AllowedSourceIps` written as text instead of a list, unless
+the run sets that list anew.
 A new version can bring a change of the database schema, so the gMSA needs `db_ddladmin` (Quick start,
 step 3) at every upgrade, not only at the first start. Without it no inventory is stored, neither of
 Windows nor of Linux servers, and the log says *Inventory schema migration failed*.
+
+**The roles on the other servers are not upgraded by this.** Upgrade the MCP host first, then compare
+these files with those of the previous package and distribute what has changed:
+
+| Changed | To do |
+|---|---|
+| `deploy\jea\AIOpsReader.*`, `Register-AIOpsReader.ps1` | the rollout of [§3](#3-fleet-jea-endpoint) |
+| `deploy\jea\scom\*` | copy the folder to the SCOM management server and run `Register-AIOpsScomReader.ps1` again (step 5); it restarts WinRM there |
+| `deploy/linux/aiops-reader` | run `install-aiops-reader.sh` again on each Linux server, with all its parameters (§10) |
+
+Until then the corrections in them are missing, and a tool can be refused a command that only the new
+role allows.
 
 **Rollback to an earlier version**: re-run the installer with `-PublishDir` pointing at the
 `publish\` folder of the earlier package (keep the previous zip). The database schema is
@@ -393,9 +423,9 @@ in config), and reaching port 5100 means read access to every server in the flee
 the LLM client hosts explicitly. An empty list means *any* source may call every tool; the
 service logs a warning at startup in that case and so does the installer. The alert webhooks
 have their own separate list (`-AlertSourceIps` → `Alerts:AllowedSourceIps`; the earlier name
-`-ScomSourceIps` still works). When the list of clients is set, the installer's loopback check
+`-ScomSourceIps` still works). When the list of clients is set, the installer's own request
 is answered with HTTP 403 — that is a healthy endpoint and the script reports it as such; add
-`127.0.0.1` only if you want that check to reach the MCP handler itself.
+`127.0.0.1` (or the IP address in `Urls`) only if you want it to reach the MCP handler itself.
 
 ## 6. Network flows (for the firewall appliances)
 
@@ -508,7 +538,8 @@ firewall rules of §6.
 **A tool reports a server as `unreachable`, or access is denied.** Run the preflight with
 that server in `-Servers`. `WinRM: FAIL` → flow 1 of §6 is not open from the MCP host, or
 WinRM is not running there. `AIOpsReader: FAIL` → the endpoint is not registered on that
-server (step 4; a domain controller never gets it). Both `PASS` but the service is still
+server (step 4; a domain controller never gets it). `AIOpsReader: WARN` → run the preflight as an
+administrator of that server, otherwise it cannot tell. Both `PASS` but the service is still
 refused → the endpoint was registered for a different principal: re-run step 4 with the
 exact account the service runs as (`sc.exe qc AiOpsMcp`). The SCCM baseline does not notice a
 wrong principal, so there correct `$principal` and delete the stamp (§3). Or check that the
@@ -516,7 +547,7 @@ server is listed by DNS name, not IP (Kerberos). The server's own view is in
 `C:\ProgramData\AIOps\Transcripts` and the Microsoft-Windows-WinRM/Operational event log.
 
 **The service does not start, or the installer ends with "MCP endpoint did not answer".**
-Look at the newest file in `C:\AiOpsMcp\logs` first, then the System event log (source
+Look at the newest file in `C:\AiOpsMcp\logs` first (elevated), then the System event log (source
 Service Control Manager). Usual causes: the host may not retrieve the gMSA password
 (`Test-ADServiceAccount` prints False — fix the gMSA's
 `PrincipalsAllowedToRetrieveManagedPassword`; a new group membership of the host needs a
@@ -529,11 +560,13 @@ the gMSA has no login or roles on the database (step 3); the port is taken by an
 remediation's error text says which: *"has not been configured"* → the placeholders at the
 top of `Remediate-AIOpsReader.ps1` were not replaced before pasting; *"Content source … is
 unreachable"* → the share or NTFS ACL does not grant read to the computer accounts; *"already
-exists and is owned by …"* → `C:\ProgramData\AIOps` or its `Deploy` subfolder was created by
-someone other than SYSTEM/Administrators — inspect it, then remove it or reset its owner as
-the message says. Remediation succeeds but the server is NonCompliant again at the next
-evaluation → a file in the content source is not the version whose hash is embedded in the
-discovery script: copy all three again, or embed the hash of the signed file if you sign them (§3).
+exists and is owned by …"* or *"is not a real folder owned by …"* → `C:\ProgramData\AIOps`, or the
+`Deploy` or `Transcripts` folder in it, was created by someone other than SYSTEM/Administrators —
+inspect it, then remove it with everything in it; *"does not resolve on this server"* → a typing error
+in `$principal`, or no domain controller answered. Remediation succeeds but the server is
+NonCompliant again at the next evaluation → a file in the content source is not the version
+whose hash is embedded in the discovery script: copy all three again, or embed the hash of the
+signed file if you sign them (§3).
 If scripts are blocked outright, check the PowerShell execution policy the configuration item runs
 under (Client Settings → Computer Agent). Under All Signed, `Register-AIOpsReader.ps1` has to be
 signed as well as the two scripts in the Configuration Item.
@@ -549,7 +582,9 @@ the service, then reconnect the client.
 
 **A Linux server is `unreachable`.** The error says why. *Host key* → the line of that server in
 the known-hosts file is missing or is written with another name than `Linux:Servers`; if the key
-changed, find out why before you replace it. *Permission denied* → the key was not installed
+changed, find out why before you replace it. *cannot use Linux:IdentityFile* → the key file on the
+MCP host: the service account cannot read it, or it is damaged.
+*Permission denied* → the key was not installed
 there, or `--from` names another address than the one the MCP host connects from. On the server:
 `journalctl -u sshd` (`-u ssh` on Debian and Ubuntu) and `journalctl -t aiops-reader`.
 
@@ -585,14 +620,17 @@ Grafana → the rule names its contact point directly and passes the notificatio
 - **Claude Code**: `claude mcp add --transport http aiops http://<mcp-host>:5100/`
 - **Onyx**: Admin Panel → MCP Actions → URL `http://<mcp-host>:5100/`, No Auth.
 
-The full integration suite (every tool over the real JEA endpoint, including the proof that
+The full integration suite (the Windows, SCOM and Active Directory tools, including the proof that
 JEA rejects write cmdlets, and the collect → SQL round trip) needs the repository and the
 SDK, one server that has the endpoint, and — because the tests connect as whoever runs them —
-an account that is a principal of that endpoint:
+an account that is a principal of that endpoint. A test whose variable is not set is skipped and the
+run still passes, so look at the number of skipped tests:
 
 ```powershell
 $env:AIOPS_LAB_SERVER = '<fleet-server-fqdn>'
 $env:AIOPS_SQL_CONNECTION = 'Server=<sql-server>;Database=AiOpsInventory;Integrated Security=true;TrustServerCertificate=true'
+$env:AIOPS_AD_FILTER = '<server-name-pattern>'  # from a domain-joined machine
+$env:AIOPS_SCOM_SERVER = '<scom-server-fqdn>'  # optional; your account needs what the gMSA got in step 5
 dotnet test tests/AiOps.Mcp.LabTests
 ```
 
@@ -648,7 +686,8 @@ bash install-aiops-reader.sh --public-key-file linux_id_ed25519.pub --from <mcp-
 - The key is accepted from the `--from` address only.
 - The script tests the sshd configuration before it reloads sshd and puts the previous one back
   if the test fails. Keep a second root session open all the same.
-- Running it again applies new parameters; its parameters always describe the complete state.
+- Running it again applies new parameters, or the role of a newer package; its parameters always
+  describe the complete state.
 - If the sshd configuration has `Match` blocks that depend on the connection, the script stops
   or warns and says what to check.
 
@@ -691,6 +730,9 @@ This way has not been tried against a joined server yet.
   contain passwords. Log messages are returned as logged, so what a program writes there is visible.
 - Log files outside the systemd journal, and the process behind a listening port (only root sees
   it; the tools name the user and the systemd unit).
+- Log entries older than the journal, which on many servers is kept in memory and starts at the last
+  boot. `get_linux_logs` cannot tell this from a time without entries. `Storage=persistent` in
+  `/etc/systemd/journald.conf` keeps the journal across restarts.
 - Usage of filesystems below a directory only root can enter. They are named in `error`, and the
   status is `partial`.
 - `rebootRequired` when no package on the server keeps track of it.
@@ -714,7 +756,7 @@ separate switch for it.
 `"openssl 1.1.1"` or `"port 8443"`, is looked up literally in the stored packages, services and
 ports of all configured servers; this needs SQL only. A question without quotes is answered by
 similarity and needs the embedding service and Qdrant. Libraries inside an application, such as a
-log4j jar, are not packages and are not found.
+log4j jar, are not packages and are not found. UDP ports of Windows servers are not stored.
 
 ## 11. Zabbix and Grafana (optional)
 
@@ -793,7 +835,7 @@ the quick start again. The parameter replaces the list, so name all of them each
 | `description` | description | description of the trigger | summary and description of the rule |
 | `severity` | `Error`, `Warning`, `Information` | disaster and high: `Error`; average and warning: `Warning`; the others: `Information` | from the label `severity`; `null` without it or for an unusual word |
 | `priority` | priority | severity as in the `get_zabbix_*` tools | the label `severity` as written |
-| `server` | monitored object | host | from the labels `host`, `hostname`, `server`, `computer`, `nodename` or `instance`; may be `null` |
+| `server` | server of the monitored object | host | from the labels `host`, `hostname`, `server`, `computer`, `nodename` or `instance`; may be `null` |
 | `timeRaised` | time raised | time of the problem; `null` before Zabbix 7.2 | time the alert started to fire |
 | `receivedAt` | time of arrival | time of arrival | time of arrival |
 | `labels` | absent | absent | labels of the alert, at most 30 |
@@ -847,16 +889,25 @@ the content type `application/json`. Names are not case-sensitive, and other fie
 | description | `description` |
 | severity | `severity`: 0, 1, 2 or a name |
 | priority | `priority` |
-| server | `monitoringObjectDisplayName`, `computer`, `server`, `monitoringObjectPath`, `netbiosComputerName` |
-| time | `timeRaised`, `timeAdded`, `createdOn`: ISO 8601, UTC without an offset; `dd.MM.yyyy HH:mm:ss` counts as local time of the MCP host |
+| server | `computer`, `server`; without them the computer in `monitoringObjectDisplayName`, `monitoringObjectPath` and `netbiosComputerName`, see below |
+| time | `timeRaised`, `timeAdded`, `createdOn`: ISO 8601, UTC without an offset; `d.M.yyyy HH:mm:ss` counts as local time of the MCP host |
 
 ```json
-{"alertId":"6f1b0c52-3f0e-4a53-9d0e-2b7f7c1f0a11","alertName":"Logical disk free space is low","description":"Disk C: is nearly full.","severity":2,"priority":"High","monitoringObjectDisplayName":"srv01.contoso.local","timeRaised":"2026-07-06T09:30:00Z"}
+{"alertId":"6f1b0c52-3f0e-4a53-9d0e-2b7f7c1f0a11","alertName":"Logical disk free space is low","description":"Disk C: is nearly full.","severity":2,"priority":"High","monitoringObjectDisplayName":"C:","monitoringObjectPath":"srv01.contoso.local","netbiosComputerName":"SRV01","timeRaised":"2026-07-06T09:30:00Z"}
 ```
+
+Send all three names of the object, as in this example: the display name is the server only when the
+object is a computer. For a disk, a web site or a database the path starts with it. A path that starts with
+`Microsoft.` names a group that watches the computer, as in heartbeat alerts; then the display name counts.
+The NetBIOS name decides when both the display name and the path look like a full host name.
 
 Build the body with a JSON function (`ConvertTo-Json`) and send it as UTF-8: a quotation mark or a line
 break in a description breaks a body that is put together from text. `AlertSourceIps`: every management
 server that sends notifications.
+
+Windows PowerShell 5.1 writes a time as `/Date(...)/`, which is not read: the alert is forwarded without
+it, and the log has a warning. Turn it into text first; SCOM gives UTC but does not mark it as such:
+`timeRaised = [datetime]::SpecifyKind($alert.TimeRaised, 'Utc').ToString('o')`
 
 **Zabbix** (6.0 or later)
 

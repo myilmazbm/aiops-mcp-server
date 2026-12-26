@@ -42,9 +42,18 @@
                 )
                 if (-not (Get-Module OperationsManager)) { Import-Module OperationsManager -ErrorAction Stop }
                 $q = @{}
-                if ($Severity)             { $q['Severity'] = $Severity }
-                if ($ResolutionState -ge 0){ $q['ResolutionState'] = [byte]$ResolutionState }
-                if ($ObjectName)           { $q['Criteria'] = "MonitoringObjectDisplayName LIKE '%$($ObjectName.Replace("'","''"))%'" }
+                if ($ObjectName) {
+                    # A disk or a database has its own display name and the server only in its path.
+                    # -Criteria is a parameter set of its own: with -Severity or -ResolutionState
+                    # next to it the call fails, so they become part of the criteria.
+                    $like = "LIKE '%$($ObjectName.Replace("'","''").Replace('*','%').Replace('?','_'))%'"
+                    $q['Criteria'] = "(MonitoringObjectDisplayName $like OR MonitoringObjectPath $like)"
+                    if ($Severity)              { $q['Criteria'] += " AND Severity = $(@{ Information = 0; Warning = 1; Error = 2 }[$Severity])" }
+                    if ($ResolutionState -ge 0) { $q['Criteria'] += " AND ResolutionState = $ResolutionState" }
+                } else {
+                    if ($Severity)              { $q['Severity'] = $Severity }
+                    if ($ResolutionState -ge 0) { $q['ResolutionState'] = [byte]$ResolutionState }
+                }
                 Get-SCOMAlert @q |
                     Sort-Object TimeRaised -Descending |
                     Select-Object -First $MaxCount |
@@ -81,20 +90,25 @@
                 if (-not (Get-Module OperationsManager)) { Import-Module OperationsManager -ErrorAction Stop }
                 $to = [datetime]::UtcNow
                 $from = $to.AddHours(-$Hours)
-                $objs = @(Get-SCOMMonitoringObject | Where-Object { $_.DisplayName -like $ObjectName -or $_.Path -like $ObjectName })
+                # A nested object has a path like 'HOST;SUBOBJECT', which an exact host name does not match.
+                $objs = @(Get-SCOMMonitoringObject | Where-Object {
+                    $_.DisplayName -like $ObjectName -or $_.Path -like $ObjectName -or ($_.Path -split ';')[0] -like $ObjectName })
                 $emitted = 0
                 foreach ($o in $objs) {
                     foreach ($p in $o.GetMonitoringPerformanceData()) {
                         if ($emitted -ge $MaxSeries) { return }
                         $full = "$($p.ObjectName)\$($p.CounterName)"
                         if ($Counter -and $full -notlike "*$Counter*") { continue }
-                        $v = @($p.GetValues($from, $to))
+                        # Without the catch only the assignment ends, and $v still holds the values
+                        # of the counter before it.
+                        try { $v = @($p.GetValues($from, $to)) }
+                        catch { Write-Error "$full on $($o.DisplayName): $($_.Exception.Message)"; continue }
                         if ($v.Count -eq 0) { continue }
                         $emitted++
                         $st = $v | Measure-Object SampleValue -Average -Minimum -Maximum
                         $last = $v | Select-Object -Last 1
                         $row = [ordered]@{
-                            Server           = $(if ($o.Path) { $o.Path } else { $o.DisplayName })
+                            Server           = $(if ($o.Path) { ($o.Path -split ';')[0] } else { $o.DisplayName })
                             MonitoringObject = $o.DisplayName
                             Counter          = $full
                             Instance         = $p.InstanceName
@@ -134,10 +148,9 @@
                 function Get-PropMap($obj, $prefix) {
                     $t = @{}
                     if (-not $obj) { return $t }
-                    # A .NET method exception is terminating in PS 5.1, so one orphaned instance
-                    # or a property whose management pack has been deleted used to abort the
-                    # whole function — the tool then returned the computers gathered so far
-                    # labelled 'error', a partial answer the LLM cannot tell from a failure.
+                    # A .NET method exception ends the statement and is reported as an error, so
+                    # one orphaned instance or a property whose management pack has been deleted
+                    # would label the whole answer 'error', which the LLM cannot tell from a failure.
                     try { $properties = @($obj.GetMonitoringProperties()) } catch { return $t }
                     foreach ($p in $properties) {
                         try { $val = $obj.GetMonitoringPropertyValue($p) } catch { continue }
@@ -169,12 +182,17 @@
                     param($classPattern)
                     $t = @{}
                     foreach ($cl in @(Get-SCOMClass -Name $classPattern -ErrorAction SilentlyContinue)) {
-                        foreach ($i in @(Get-SCOMClassInstance -Class $cl -ErrorAction SilentlyContinue)) {
+                        foreach ($i in @(Get-SCOMClassInstance -Class $cl -ErrorAction SilentlyContinue -ErrorVariable readErrors)) {
                             $key = ($i.Path -split ';')[0]
                             if (-not $key) { $key = $i.DisplayName }
                             if (-not $t.ContainsKey($key)) { $t[$key] = @() }
                             $t[$key] += $i
                         }
+                        # A class without instances is normal. Any other error must not look like a
+                        # host without disks. CategoryInfo.Reason is the exception type, not localized
+                        # text. An error that ended the call is no ErrorRecord here and already reported.
+                        $readErrors | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] -and $_.CategoryInfo.Reason -ne 'ObjectNotFoundException' } |
+                            Select-Object -First 1 | ForEach-Object { Write-Error "$($cl.Name): $_" }
                     }
                     $t
                 }
@@ -230,8 +248,14 @@
                     [ValidateRange(200, 20000)] [int] $MaxKnowledgeLength = 4000
                 )
                 if (-not (Get-Module OperationsManager)) { Import-Module OperationsManager -ErrorAction Stop }
-                $a = Get-SCOMAlert -Id $AlertId -ErrorAction SilentlyContinue
-                if (-not $a) { return }
+                $a = Get-SCOMAlert -Id $AlertId -ErrorAction SilentlyContinue -ErrorVariable readErrors
+                if (-not $a) {
+                    # No output means that the alert no longer exists; a failed read must not look the
+                    # same. An error that ended the call is no ErrorRecord here and already reported.
+                    $readErrors | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] -and $_.CategoryInfo.Reason -ne 'ObjectNotFoundException' } |
+                        Select-Object -First 1 | ForEach-Object { Write-Error -ErrorRecord $_ }
+                    return
+                }
 
                 # MonitoringRuleId holds a MONITOR id when IsMonitorAlert, a RULE id otherwise.
                 $src = $null
@@ -273,6 +297,13 @@
                         $field = $(if ($x.Property) { "$($x.Property)" } else { "$($x.Parameter)" })
                         $ctx = ''
                         if ($x.Context) { $ctx = "$($x.Context.Identifier.Path)" }
+                        # Set when the override is for one object; Context is still the whole class then.
+                        if ($x.ContextInstance) {
+                            $ci = $null
+                            $ci = Get-SCOMClassInstance -Id $x.ContextInstance -ErrorAction SilentlyContinue
+                            $ctx = "$ctx (only: $(if ($ci) { $ci.DisplayName } else { $x.ContextInstance }))"
+                        }
+                        $omp = $null   # a failing call would leave the pack of the previous override
                         $omp = $x.GetManagementPack()
                         $ompName = ''
                         if ($omp) { $ompName = $(if ($omp.DisplayName) { $omp.DisplayName } else { $omp.Name }) }
@@ -329,7 +360,9 @@
                 if (-not (Get-Module OperationsManager)) { Import-Module OperationsManager -ErrorAction Stop }
                 $mg = Get-SCOMManagementGroup
                 $since = [datetime]::UtcNow.AddHours(-$Hours)
-                $objs = @(Get-SCOMMonitoringObject | Where-Object { $_.DisplayName -like $ObjectName -or $_.Path -like $ObjectName })
+                # A nested object has a path like 'HOST;SUBOBJECT', which an exact host name does not match.
+                $objs = @(Get-SCOMMonitoringObject | Where-Object {
+                    $_.DisplayName -like $ObjectName -or $_.Path -like $ObjectName -or ($_.Path -split ';')[0] -like $ObjectName })
                 $monCache = @{}   # class id -> monitors, so repeated classes cost one lookup
                 # Collect, then sort by time, then cap. Stopping at the cap during enumeration
                 # returned whichever monitor happened to be walked first: one flapping disk
@@ -339,6 +372,7 @@
                 # enumeration order only matters in genuinely extreme cases.
                 $scanCeiling = [Math]::Max(2000, $MaxChanges * 20)
                 $collected = [System.Collections.Generic.List[object]]::new()
+                $unread = [System.Collections.Generic.List[string]]::new()
 
                 foreach ($o in $objs) {
                     if ($collected.Count -ge $scanCeiling) { break }
@@ -364,7 +398,7 @@
                     try {
                         $states = @($o.GetMonitoringStates(
                             [System.Collections.Generic.ICollection[Microsoft.EnterpriseManagement.Configuration.ManagementPackMonitor]]$list))
-                    } catch { continue }
+                    } catch { $unread.Add("$($o.DisplayName) ($($_.Exception.Message))"); continue }
 
                     foreach ($st in $states) {
                         # GetStateChangeEvents() takes no criteria overload — filter here.
@@ -373,9 +407,10 @@
                             if ($OnlyUnhealthy -and "$($e.NewHealthState)" -eq 'Success') { continue }
                             if ($collected.Count -ge $scanCeiling) { break }
                             $collected.Add([pscustomobject]@{
-                                Server         = $(if ($o.Path) { $o.Path } else { $o.DisplayName })
+                                Server         = $(if ($o.Path) { ($o.Path -split ';')[0] } else { $o.DisplayName })
                                 MonitoringObject = $o.DisplayName
-                                Monitor        = "$($st.MonitorDisplayName)"
+                                # Not every management pack has display names, and the tool drops a row without a monitor.
+                                Monitor        = $(if ($st.MonitorDisplayName) { "$($st.MonitorDisplayName)" } elseif ($st.MonitorName) { "$($st.MonitorName)" } else { "$($st.MonitorId)" })
                                 TimeGeneratedUtc = $e.TimeGenerated
                                 OldHealthState = "$($e.OldHealthState)"
                                 NewHealthState = "$($e.NewHealthState)"
@@ -385,6 +420,7 @@
                 }
 
                 $collected | Sort-Object -Property TimeGeneratedUtc -Descending | Select-Object -First $MaxChanges
+                if ($unread.Count -gt 0) { Write-Error "$($unread.Count) object(s) could not be read, first $($unread[0])" }
             }
         }
         @{
@@ -426,32 +462,44 @@
 
                 $servers = & $tryAdmin 'management server details' { Get-SCOMManagementServer -ErrorAction Stop }
                 $agents  = & $tryAdmin 'agent details' { Get-SCOMAgent -ErrorAction Stop }
+                # Every role can read class instances, so an error here is a failed read, not a
+                # refusal. What it leaves unknown is added to $unavailable too: 'no agents' and
+                # 'no grey agents' are answers, and wrong ones after a failed read.
+                $failed = @{}   # class name -> error
                 $byClass = {
                     param([string] $className)
-                    $cl = Get-SCOMClass -Name $className -ErrorAction SilentlyContinue
-                    if ($cl) { @(Get-SCOMClassInstance -Class $cl -ErrorAction SilentlyContinue) } else { @() }
+                    try {
+                        Get-SCOMClassInstance -Class (Get-SCOMClass -Name $className -ErrorAction Stop) -ErrorAction SilentlyContinue -ErrorVariable readErrors
+                        # A class without instances is an answer, not a failed read.
+                        $readErrors = @($readErrors | Where-Object { $_.CategoryInfo.Reason -ne 'ObjectNotFoundException' })
+                        if ($readErrors) { $failed[$className] = "$($readErrors[0])" }
+                    } catch { $failed[$className] = "$_" }
                 }
                 # An empty result is treated like a refusal when the class instances say otherwise:
                 # the SDK may answer a read-only operator with nothing rather than with an error.
                 if ($null -eq $servers -or $servers.Count -eq 0) {
                     $servers = @(& $byClass 'Microsoft.SystemCenter.ManagementServer')
                     if ($servers.Count -gt 0 -and -not $unavailable.Contains('management server details')) { $unavailable.Add('management server details') }
+                    if ($failed['Microsoft.SystemCenter.ManagementServer']) { $unavailable.Add('management server list') }
                 }
+                $agentInstances = @(& $byClass 'Microsoft.SystemCenter.Agent')
                 if ($null -eq $agents -or $agents.Count -eq 0) {
-                    $agents = @(& $byClass 'Microsoft.SystemCenter.Agent')
+                    $agents = $agentInstances
                     if ($agents.Count -gt 0 -and -not $unavailable.Contains('agent details')) { $unavailable.Add('agent details') }
+                    if ($failed['Microsoft.SystemCenter.Agent']) { $unavailable.Add('agent list') }
                 }
 
-                # Heartbeat truth lives on the watcher, not on the agent object: Get-SCOMAgent
-                # has no last-heartbeat property at all.
-                $watchers = @()
-                $wcls = Get-SCOMClass -Name 'Microsoft.SystemCenter.HealthServiceWatcher' -ErrorAction SilentlyContinue
-                if ($wcls) { $watchers = @(Get-SCOMClassInstance -Class $wcls -ErrorAction SilentlyContinue) }
-                # Grey means the health service watcher has stopped hearing from the agent: the watcher is
-                # Uninitialized or unavailable. A Warning or Error watcher is an agent that IS reporting
+                # Grey means that SCOM has stopped hearing from the agent: the agent instance is
+                # unavailable, or its watcher is unavailable or Uninitialized. The watcher alone is not
+                # enough. It runs on a management server, so it can turn to Error and stay available.
+                # A Warning or Error watcher of an available agent is an agent that IS reporting
                 # and has something wrong with it — counting those as grey told the LLM that a healthy,
                 # fully reporting host was unmonitored, which invalidates every other answer about it.
+                $watchers = @(& $byClass 'Microsoft.SystemCenter.HealthServiceWatcher')
                 $grey = @($watchers | Where-Object { -not $_.IsAvailable -or "$($_.HealthState)" -eq 'Uninitialized' })
+                $greyNames = @($grey | ForEach-Object { "$($_.DisplayName)" })
+                $grey += @($agentInstances | Where-Object { $_.IsAvailable -eq $false -and $greyNames -notcontains "$($_.DisplayName)" })
+                if ($failed['Microsoft.SystemCenter.Agent'] -or $failed['Microsoft.SystemCenter.HealthServiceWatcher']) { $unavailable.Add('grey agents') }
 
                 # Settings have no monitoring-object equivalent: unreadable means null, never 0.
                 $hb      = @(& $tryAdmin 'heartbeat settings' { Get-SCOMHeartbeatSetting -ErrorAction Stop })[0]
@@ -461,31 +509,32 @@
 
                 # Maintenance mode: there is no global "list everything in MM" cmdlet, so scan
                 # the flag that every monitoring object already carries.
+                $computers = @(& $byClass 'Microsoft.Windows.Computer')
+                if ($failed['Microsoft.Windows.Computer']) { $unavailable.Add('maintenance mode') }
                 $inMm = @()
-                $ccls = Get-SCOMClass -Name 'Microsoft.Windows.Computer' -ErrorAction SilentlyContinue
-                if ($ccls) {
-                    foreach ($i in @(Get-SCOMClassInstance -Class $ccls -ErrorAction SilentlyContinue |
-                                     Where-Object { $_.InMaintenanceMode })) {
-                        $mm = Get-SCOMMaintenanceMode -Instance $i -ErrorAction SilentlyContinue
-                        $inMm += (("$($i.DisplayName)", "$(if ($mm.StartTime) { [datetime]::SpecifyKind($mm.StartTime,'Utc').ToString('o') })", "$(if ($mm.ScheduledEndTime) { [datetime]::SpecifyKind($mm.ScheduledEndTime,'Utc').ToString('o') })",
-                                   "$($mm.Reason)", "$($mm.User)") |
-                            ForEach-Object { "$_".Replace('|', '/') }) -join '|'
-                    }
+                foreach ($i in @($computers | Where-Object { $_.InMaintenanceMode })) {
+                    $mm = Get-SCOMMaintenanceMode -Instance $i -ErrorAction SilentlyContinue
+                    $inMm += (("$($i.DisplayName)", "$(if ($mm.StartTime) { [datetime]::SpecifyKind($mm.StartTime,'Utc').ToString('o') })", "$(if ($mm.ScheduledEndTime) { [datetime]::SpecifyKind($mm.ScheduledEndTime,'Utc').ToString('o') })",
+                               "$($mm.Reason)", "$($mm.User)") |
+                        ForEach-Object { "$_".Replace('|', '/') }) -join '|'
                 }
 
                 # Coverage gap: discovered Windows computers that have no agent. The management
                 # server itself legitimately has none, so it is reported, not hidden.
-                $agentNames = @($agents | ForEach-Object { "$($_.DisplayName)" })
-                $compNames = @()
-                if ($ccls) { $compNames = @(Get-SCOMClassInstance -Class $ccls -ErrorAction SilentlyContinue | ForEach-Object { "$($_.DisplayName)" }) }
-                $noAgent = @($compNames | Where-Object { $agentNames -notcontains $_ })
+                $noAgent = @()
+                if ($failed['Microsoft.Windows.Computer'] -or $unavailable.Contains('agent list')) {
+                    $unavailable.Add('computers without agent')
+                } else {
+                    $agentNames = @($agents | ForEach-Object { "$($_.DisplayName)" })
+                    $noAgent = @($computers | ForEach-Object { "$($_.DisplayName)" } | Where-Object { $agentNames -notcontains $_ })
+                }
 
                 [pscustomobject]@{
                     ManagementGroup     = "$($mg.Name)"
                     ManagementGroupVersion = "$($mg.Version)"
                     IsConnected         = [bool]$mg.IsConnected
-                    AgentCount          = [int]$agents.Count
-                    GreyAgentCount      = [int]$grey.Count
+                    AgentCount          = $(if ($unavailable.Contains('agent list')) { $null } else { [int]$agents.Count })
+                    GreyAgentCount      = $(if ($unavailable.Contains('grey agents')) { $null } else { [int]$grey.Count })
                     PendingAgentCount   = $(if ($null -ne $pending) { [int]$pending.Count } else { $null })
                     NotificationSubscriptionCount = $(if ($null -ne $subs) { [int]$subs.Count } else { $null })
                     HeartbeatIntervalSeconds = $(if ($hb) { [int]$hb.AgentHeartbeatInterval } else { $null })
@@ -494,8 +543,10 @@
                     # get_scom_performance and get_scom_state_changes can meaningfully ask.
                     PerformanceRetentionDays = $(if ($groom) { [int]$groom.PerformanceDataDaysToKeep } else { $null })
                     StateChangeRetentionDays = $(if ($groom) { [int]$groom.StateChangeEventDaysToKeep } else { $null })
-                    # Names of the parts the caller's SCOM role could not read (empty for an administrator).
+                    # Names of the parts the caller's SCOM role could not read and of those a failed read
+                    # leaves unknown. ReadError says why that read failed.
                     Unavailable         = @($unavailable)
+                    ReadError           = "$($failed.Values | Select-Object -First 1)"
                     ManagementServers   = @($servers | Select-Object -First $MaxRows | ForEach-Object {
                         (("$($_.DisplayName)", "$($_.HealthState)", "$($_.Version)", "$($_.IsRootManagementServer)") |
                             ForEach-Object { "$_".Replace('|', '/') }) -join '|' })

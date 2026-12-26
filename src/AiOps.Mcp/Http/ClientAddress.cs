@@ -20,4 +20,18 @@ public static class ClientAddress
     public static bool IsAllowed(string? remoteIp, string[] allowed)
         => allowed is not { Length: > 0 }
            || (remoteIp is not null && allowed.Contains(remoteIp, StringComparer.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// The configuration binder ignores a single value where a list belongs. The allow-list would stay
+    /// empty and admit everybody although one is written down, so the service must not start.
+    /// </summary>
+    public static void RequireLists(IConfiguration configuration)
+    {
+        foreach (var key in new[] { "Mcp:AllowedClientIps", "Alerts:AllowedSourceIps" })
+        {
+            // An empty JSON list is an empty text here.
+            if (!string.IsNullOrWhiteSpace(configuration[key]))
+                throw new InvalidOperationException($"{key} must be a list, for example [ \"192.0.2.5\" ], not a single value.");
+        }
+    }
 }

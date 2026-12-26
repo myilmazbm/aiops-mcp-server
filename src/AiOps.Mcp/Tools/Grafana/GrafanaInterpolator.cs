@@ -108,9 +108,11 @@ internal sealed partial class GrafanaInterpolator
         {
             var existing = variable.Type == "datasource" ? sources.OptionsFor(variable) : [];
             IReadOnlyList<GrafanaOption> options = [.. existing, .. variable.Options];
-            _selections[variable.Name] = requested is not null && requested.TryGetValue(variable.Name, out var value)
+            var selection = requested is not null && requested.TryGetValue(variable.Name, out var value)
                 ? Select(variable, options, ReadValues(variable.Name, value))
                 : existing.Count > 0 ? SavedSource(variable, options, existing) : Saved(variable, options);
+            // "All" are the sources that exist here; the saved ones can be from another server.
+            _selections[variable.Name] = selection.All && existing.Count > 0 ? selection with { Options = existing } : selection;
         }
 
         if (requested?.Keys.FirstOrDefault(k => !_selections.ContainsKey(k)) is { } unknown)
@@ -220,14 +222,15 @@ internal sealed partial class GrafanaInterpolator
         {
             output.Append(template, position, match.Index - position);
             position = match.Index + match.Length;
-            output.Append(Replace(match, output.ToString(), template.AsSpan(position), context, field));
+            output.Append(Replace(match, template, output.ToString(), context, field));
         }
 
         return output.Append(template, position, template.Length - position).ToString();
     }
 
-    private string Replace(Match match, string before, ReadOnlySpan<char> after, GrafanaQueryContext context, string field)
+    private string Replace(Match match, string template, string before, GrafanaQueryContext context, string field)
     {
+        var after = template.AsSpan(match.Index + match.Length);
         var name = match.Groups["name"].Value;
         var format = match.Groups["format"] is { Success: true } f ? f.Value : null;
         // Legend texts are display only: Grafana leaves an unknown reference as it is, and so may we.
@@ -238,7 +241,12 @@ internal sealed partial class GrafanaInterpolator
         {
             Authorize(selection, context,
                 display || format is "singlequote" or "doublequote" ? Position.StringLiteral : field == "expr" ? PositionAfter(before) : Position.Code);
-            var text = match.Groups["path"].Success ? null : Format(selection, format, context.Dialect, IsWholeRegexMatcher(before, after), out problem);
+            // Elasticsearch: only query strings are Lucene. The same escaping would turn the name of a field into another one.
+            var dialect = context.Dialect == QueryDialect.Lucene && field != "query" ? QueryDialect.Other : context.Dialect;
+            if (format is null && dialect == QueryDialect.InfluxDb && IsEscapedByInflux(selection, match, template))
+                format = "regex";
+            var text = match.Groups["path"].Success ? null : Format(
+                selection, format, dialect, IsWholeRegexMatcher(before, after), field == "expr" && IsEqualityMatcher(before), out problem);
             if (text is not null && Reference().Matches(text).Any(m => _selections.ContainsKey(m.Groups["name"].Value)))
                 problem = "its value contains another variable";
             else if (text is not null)
@@ -246,6 +254,8 @@ internal sealed partial class GrafanaInterpolator
                 Used[name] = Shown(selection);
                 if (selection.Note is not null)
                     Notes.Add(selection.Note);
+                if (context.Dialect == QueryDialect.DataSourceReference)
+                    ReportUnused(selection, text, context.Source.Type);
                 return text;
             }
         }
@@ -309,12 +319,31 @@ internal sealed partial class GrafanaInterpolator
     private static string Shown(Selection selection)
         => selection.All ? "All" : TextUtil.Truncate(string.Join(", ", selection.Values.Select(v => v.Value)), 200);
 
+    private static IReadOnlyList<GrafanaOption> Selected(Selection selection) => selection.All ? selection.Options : selection.Values;
+
+    /// <summary>A setting takes one value, for several data sources Grafana takes the first. What the others hold stays unknown.</summary>
+    private void ReportUnused(Selection selection, string used, string what)
+    {
+        var selected = Selected(selection).DistinctBy(o => o.Value).ToList();
+        if (selected.Count < 2 || selected[0].Value != used)
+            return;
+
+        Used[selection.Variable.Name] = TextUtil.Truncate(used, 200);
+        var others = string.Join(", ", selected.Skip(1).Take(MaxListedOptions).Select(o => TextUtil.Truncate(o.Text, 100)));
+        Notes.Add($"Variable '{selection.Variable.Name}' has several values, but only '{TextUtil.Truncate(selected[0].Text, 100)}' was used for the {what}. " +
+            $"For the others call again with each of: {others}{(selected.Count > MaxListedOptions + 1 ? ", ..." : "")}.");
+    }
+
+    internal static Position PositionAfter(string query) => PositionAfter(query, out _);
+
     /// <summary>
     /// Where text appended to <paramref name="query"/> lands. Looks at the query as built so far, so
     /// a saved value that contains a quote counts.
     /// </summary>
-    internal static Position PositionAfter(string query)
+    /// <param name="opened">Index of the quote that opens the string literal, if the text lands in one.</param>
+    private static Position PositionAfter(string query, out int opened)
     {
+        opened = 0;
         var quote = '\0';
         var bracket = false;
         for (var i = 0; i < query.Length; i++)
@@ -323,7 +352,7 @@ internal sealed partial class GrafanaInterpolator
             if (quote == '\0')
             {
                 if (c is '"' or '\'' or '`')
-                    quote = c;
+                    (quote, opened) = (c, i);
                 else if (c is '[' or ']')
                     bracket = c == '[';
                 else if (c == '#' && (i = query.IndexOf('\n', i)) < 0) // comment: quotes in it mean nothing
@@ -348,6 +377,22 @@ internal sealed partial class GrafanaInterpolator
     private static bool IsWholeRegexMatcher(string before, ReadOnlySpan<char> after)
         => before.EndsWith('"') && after.StartsWith('"') && before.AsSpan()[..^1].TrimEnd() is var head
            && (head.EndsWith("=~", StringComparison.Ordinal) || head.EndsWith("!~", StringComparison.Ordinal));
+
+    /// <summary>
+    /// True for the variable in {label="$var"}. A list is written as a regex, which finds nothing
+    /// there and excludes nothing behind "!=".
+    /// </summary>
+    private static bool IsEqualityMatcher(string before)
+        => PositionAfter(before, out var opened) == Position.StringLiteral && before.AsSpan(0, opened).TrimEnd().EndsWith("=", StringComparison.Ordinal);
+
+    /// <summary>
+    /// The InfluxDB plugin escapes a value that is not multi-value where "$name", but not "${name}",
+    /// stands in a regex literal. It leaves alone what starts with a number.
+    /// </summary>
+    private static bool IsEscapedByInflux(Selection selection, Match reference, string template)
+        => !selection.Variable.Multi && reference.Value == $"${reference.Groups["name"].Value}"
+           && !(selection.Values is [var single] && LeadingNumber().IsMatch(single.Value))
+           && RegexLiteral().Matches(template).Any(r => r.Index < reference.Index && reference.Index < r.Index + r.Length);
 
     /// <summary>Built-in variables. Returns null for one that cannot be resolved here.</summary>
     private string? Global(string reference, string name, string? format, GrafanaQueryContext context)
@@ -374,12 +419,15 @@ internal sealed partial class GrafanaInterpolator
         var literal = name.All(char.IsAsciiDigit) // "$1": a capture group of label_replace or a regex
             || (context.Source.Type == GrafanaDataSources.Expression.Type && context.RefIds.Contains(name))
             || (context.Dialect == QueryDialect.InfluxDb && name is "timeFilter" or "interval") // expanded by the InfluxDB backend
+            || (name is "left" or "right" // the two sides of a KQL join
+                && context.Source.Type is "grafana-azure-monitor-datasource" or "grafana-azure-data-explorer-datasource")
             || (name.StartsWith("__", StringComparison.Ordinal) && !BrowserGlobals.Contains(name)
                 && context.Dialect is not (QueryDialect.Prometheus or QueryDialect.Loki or QueryDialect.DataSourceReference));
         return literal ? reference : null;
     }
 
-    private string? Format(Selection selection, string? format, QueryDialect dialect, bool wholeRegexMatcher, out string problem)
+    private string? Format(
+        Selection selection, string? format, QueryDialect dialect, bool wholeRegexMatcher, bool equalityMatcher, out string problem)
     {
         var variable = selection.Variable;
         problem = "";
@@ -389,7 +437,7 @@ internal sealed partial class GrafanaInterpolator
             return Reference().IsMatch(variable.CustomAll) ? null : variable.CustomAll;
         }
 
-        var options = selection.All ? selection.Options : selection.Values;
+        var options = Selected(selection);
         if (options.Count == 0)
         {
             // Most query variables are saved without options. "Any value" is the closest match for
@@ -412,6 +460,12 @@ internal sealed partial class GrafanaInterpolator
             // Most plugins write a list in their own way. A guess that is wrong matches nothing, which
             // would be reported as "no data".
             problem = "it has several values and how this data source writes a list is not known; pass a single value in variables";
+            return null;
+        }
+
+        if (format is null && values.Count > 1 && equalityMatcher && dialect is QueryDialect.Prometheus or QueryDialect.Loki)
+        {
+            problem = "the query compares it with '=' or '!=', which take one value; pass a single value in variables";
             return null;
         }
 
@@ -508,6 +562,13 @@ internal sealed partial class GrafanaInterpolator
 
     [GeneratedRegex(@"[\\^$*+?.()|[\]{}/]", RegexOptions.CultureInvariant)]
     private static partial Regex RegexSpecial();
+
+    /// <summary>A regex literal of InfluxQL, as Grafana recognizes it: anything between two slashes of one line.</summary>
+    [GeneratedRegex(@"/(?:[^\r\n\[/\\]|\\.|\[(?:[^\r\n\]\\]|\\.)*\])+/", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex RegexLiteral();
+
+    [GeneratedRegex(@"\A\s*[+-]?\.?[0-9]", RegexOptions.CultureInvariant)]
+    private static partial Regex LeadingNumber();
 
     [GeneratedRegex(@"[$^*{}\[\]'+?.()|]", RegexOptions.CultureInvariant)]
     private static partial Regex LabelRegexSpecial();

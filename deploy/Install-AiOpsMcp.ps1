@@ -48,6 +48,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $serviceName = 'AiOpsMcp'
 $configName  = 'appsettings.Production.json'
+. (Join-Path $PSScriptRoot 'SecretFolder.ps1')
 
 # Absolute and without a backslash at the end: Windows PowerShell 5.1 puts a path that contains a
 # space in quotes, and a backslash before the closing quote joins it to the next argument. The root
@@ -130,6 +131,11 @@ foreach ($secretPath in @($LinuxKnownHostsFile, $LinuxIdentityFile, $ZabbixToken
 }
 
 if (-not (Test-Path -LiteralPath $PublishDir)) { throw "PublishDir not found: $PublishDir" }
+if (-not (Test-Path -LiteralPath (Join-Path $PublishDir 'AiOps.Mcp.exe'))) {
+    throw "$PublishDir does not contain AiOps.Mcp.exe; pass the 'publish' folder of the extracted package. Nothing was changed."
+}
+$problem = Get-InstallFolderProblem -InstallDir $InstallDir -PublishDir $PublishDir
+if ($problem) { throw "$problem. Nothing was changed." }
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 
 # Read before anything is changed: a file that turns out to be unreadable halfway through would
@@ -143,6 +149,16 @@ if (Test-Path -LiteralPath $configPath) {
         throw "$configPath must be JSON in UTF-8 (in Windows PowerShell 5.1 also without comments and trailing commas); nothing was changed. $($_.Exception.Message)"
     }
     if ($null -eq $config) { throw "$configPath is empty; nothing was changed. Restore it, or delete it to have a new one written." }
+
+    # The service does not start with text where it needs a list.
+    $kept = [ordered]@{}
+    if (-not $PSBoundParameters.ContainsKey('AllowedClientIps')) { $kept['Mcp:AllowedClientIps']    = $config.Mcp.AllowedClientIps }
+    if (-not $PSBoundParameters.ContainsKey('AlertSourceIps'))   { $kept['Alerts:AllowedSourceIps'] = $config.Alerts.AllowedSourceIps }
+    foreach ($setting in $kept.Keys) {
+        if ($kept[$setting] -is [string] -and $kept[$setting].Trim()) {
+            throw "$setting in $configPath must be a list: `"$(($setting -split ':')[1])`": [ `"<address>`", `"<address>`" ]. The service does not start with text there. Nothing was changed."
+        }
+    }
 }
 
 # 1. Stop the service before touching any file: the running host holds AiOps.Mcp.exe and its
@@ -183,6 +199,13 @@ if (Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
         throw "Could not take a rollback copy of $InstallDir (robocopy exit code $copyExitCode); nothing was changed."
     }
 }
+
+# Below C:\ every user may create files, and the service would load a DLL that lies next to its exe.
+# Closed before the copy, which then removes what was put there earlier. SIDs, because names are localized.
+icacls $InstallDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls could not restrict $InstallDir to SYSTEM and Administrators (exit code $LASTEXITCODE)." }
+$problem = Get-SecretPathProblem -Path $InstallDir
+if ($problem) { Write-Warning "What the service runs is not protected: $problem." }
 
 robocopy $PublishDir $InstallDir /MIR /XF $configName /XD logs /R:2 /W:2 /NFL /NDL /NJH /NJS | Out-Null
 $copyExitCode = $LASTEXITCODE
@@ -233,8 +256,15 @@ foreach ($setting in $integrationSettings.Keys) {
 }
 $config | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $configPath -Encoding UTF8
 
-# An upgrade without -Port keeps the port of the existing configuration.
-if ("$($config.Urls)" -match '^http://[^/;]+:(\d+)') { $Port = [int]$Matches[1] }
+# An upgrade without -Port keeps the address and the port of the existing configuration. Only with an
+# IP address does the service not listen on loopback.
+$checkAddress = '127.0.0.1'
+if ("$($config.Urls)" -match '^http://([^/;]+):(\d+)') {
+    $Port      = [int]$Matches[2]
+    $listensOn = $null
+    if ([System.Net.IPAddress]::TryParse($Matches[1], [ref]$listensOn) -and
+        @([System.Net.IPAddress]::Any, [System.Net.IPAddress]::IPv6Any) -notcontains $listensOn) { $checkAddress = $Matches[1] }
+}
 
 if (@($config.Mcp.AllowedClientIps | Where-Object { $_ }).Count -eq 0) {
     Write-Warning "Mcp:AllowedClientIps is empty: any host that can reach port $Port may call every tool on the fleet. Pass -AllowedClientIps with the LLM client host IPs unless the network appliances already restrict the port."
@@ -272,8 +302,11 @@ Start-Sleep -Seconds 8
 $body = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"install","version":"1"}}}'
 $smokeNote = ''
 $smokeOk   = $false
+# A proxy would answer in place of the service, and its 403 would count as a healthy one.
+$systemProxy = [System.Net.WebRequest]::DefaultWebProxy
+[System.Net.WebRequest]::DefaultWebProxy = $null
 try {
-    $resp = Invoke-WebRequest "http://127.0.0.1:$Port/" -Method Post -ContentType 'application/json' `
+    $resp = Invoke-WebRequest "http://$($checkAddress):$Port/" -Method Post -ContentType 'application/json' `
         -Headers @{ Accept = 'application/json, text/event-stream' } -Body $body -UseBasicParsing -TimeoutSec 15
     $smokeOk = ($resp.StatusCode -eq 200 -and $resp.Content -match 'AiOps.Mcp')
 } catch {
@@ -281,14 +314,16 @@ try {
     if ($_.Exception.PSObject.Properties.Match('Response').Count -gt 0 -and $_.Exception.Response) {
         $status = [int]$_.Exception.Response.StatusCode
     }
-    # 403 means the listener is up and rejected loopback, which is expected when
-    # Mcp:AllowedClientIps is set and does not list 127.0.0.1: a healthy endpoint.
+    # 403 means the listener is up and rejected this host, which is expected when
+    # Mcp:AllowedClientIps is set and does not list the address asked: a healthy endpoint.
     if ($status -eq 403) {
         $smokeOk   = $true
-        $smokeNote = ' (endpoint answered 403 to loopback: 127.0.0.1 is not in Mcp:AllowedClientIps, which is expected)'
+        $smokeNote = " (endpoint answered 403: $checkAddress is not in Mcp:AllowedClientIps, which is expected)"
     } else {
         throw
     }
+} finally {
+    [System.Net.WebRequest]::DefaultWebProxy = $systemProxy
 }
 if (-not $smokeOk) { throw "Service started but MCP endpoint did not answer" }
 Write-Host "OK: $serviceName running, MCP endpoint answering on port $Port.$smokeNote Logs: $InstallDir\logs"

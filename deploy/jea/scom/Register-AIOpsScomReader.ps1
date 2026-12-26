@@ -41,10 +41,29 @@ $scriptRoot    = Split-Path -Parent $MyInvocation.MyCommand.Path
 # write its own transcript - JEA fails the session when transcription cannot be started.
 # That grant goes to the MCP service identity itself, never to Users.
 # Idempotent: the DACL is rewritten from scratch on every run.
-if (-not (Test-Path $transcriptDir)) { New-Item -ItemType Directory -Path $transcriptDir -Force | Out-Null }
+# C:\ProgramData lets every local user create folders, and the owner of a folder can always change
+# its ACL back. A folder that somebody else prepared, or a link to one, is therefore refused, not
+# repaired: what is already in it would keep its own rights. Where Windows makes an administrator
+# the personal owner of what he creates, two more owners are fine: the account running this
+# script, and the owner of the module folder. Only an administrator can have created that one
+# below Program Files, and an endpoint he registered must stay updatable by others.
+$trustedOwners = @('S-1-5-18', 'S-1-5-32-544', [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+$ownerOnly     = [System.Security.AccessControl.AccessControlSections]::Owner
+if (Test-Path -LiteralPath $modulePath) {
+    $trustedOwners += (Get-Item -LiteralPath $modulePath -Force).GetAccessControl($ownerOnly).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+}
+foreach ($dir in @((Split-Path -Parent $transcriptDir), $transcriptDir)) {
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+    $item  = Get-Item -LiteralPath $dir -Force
+    $owner = $item.GetAccessControl($ownerOnly).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $trustedOwners -notcontains $owner) {
+        throw "$dir is not a real folder owned by SYSTEM or Administrators (owner: $owner), so somebody else could read the transcripts. The endpoint was not changed. Inspect the folder, remove it with everything in it, then run this script again."
+    }
+}
 
 $transcriptAcl = New-Object System.Security.AccessControl.DirectorySecurity
 $transcriptAcl.SetAccessRuleProtection($true, $false)   # disable inheritance, drop inherited ACEs
+$transcriptAcl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
 $aclInherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
 # Well-known SIDs, not names: localized (Turkish) Windows installations rename both groups.
 foreach ($wellKnownSid in @('S-1-5-18', 'S-1-5-32-544')) {      # Local System, BUILTIN\Administrators

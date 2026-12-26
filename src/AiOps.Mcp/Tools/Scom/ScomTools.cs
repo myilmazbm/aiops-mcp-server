@@ -28,6 +28,8 @@ public static class ScomTools
     public const int MaxHours = 720;
     public const int DefaultMaxSeries = 100;
     public const int MaxSeriesCeiling = 200;
+    /// <summary>Lower with raw samples: a series carries up to 200 of them.</summary>
+    public const int MaxSeriesCeilingWithSamples = 10;
     public const int DefaultMaxComputers = 50;
     public const int MaxComputersCeiling = 100;
     public const int DefaultMaxChanges = 100;
@@ -36,17 +38,24 @@ public static class ScomTools
     public const int MaxKnowledgeLength = 1500;
     public const int MonitoringHealthMaxRows = 200;
 
+    /// <summary>
+    /// What the monitoring health wrapper names as unavailable after a failed read. Its other
+    /// names are reads that the SCOM role of the service account does not permit.
+    /// </summary>
+    internal static readonly HashSet<string> FailedReads =
+        ["management server list", "agent list", "grey agents", "maintenance mode", "computers without agent"];
+
     private static readonly HashSet<string> Severities = new(StringComparer.OrdinalIgnoreCase) { "Error", "Warning", "Information" };
 
     [McpServerTool(Name = "get_scom_alerts", ReadOnly = true)]
-    [Description("Lists SCOM alerts from the management server. Filter by severity (Error|Warning|Information), resolution state and a substring of the monitored object's display name (e.g. a server name). resolution_state defaults to 0, which is New only: a tuned management group moves acknowledged-but-still-open alerts to custom states (249 Acknowledged, 247 Assigned, and others between 1 and 254), and those are NOT returned by the default. Pass resolution_state=null to see every alert including acknowledged ones before concluding a server has no open alerts; 255 is Closed. Descriptions are truncated to 1000 characters.")]
+    [Description("Lists SCOM alerts from the management server. Filter by severity (Error|Warning|Information), resolution state and a server or object name. resolution_state defaults to 0, which is New only: a tuned management group moves acknowledged-but-still-open alerts to custom states (249 Acknowledged, 247 Assigned, and others between 1 and 254), and those are NOT returned by the default. Pass resolution_state=null to see every alert including acknowledged ones before concluding a server has no open alerts; 255 is Closed. Descriptions are truncated to 1000 characters.")]
     public static async Task<GetScomAlertsResult> GetScomAlerts(
         IRemoteExecutor executor,
         IOptions<ScomOptions> options,
         ILoggerFactory loggerFactory,
         [Description("Error | Warning | Information (optional)")] string? severity = null,
         [Description("0 = New only (default; excludes acknowledged states 1-254), 255 = Closed, null = any state")] int? resolution_state = 0,
-        [Description("Substring of the monitored object's display name, e.g. 'SRV01' (optional)")] string? monitoring_object = null,
+        [Description("Part of the monitored object's display name or path, e.g. 'SRV01', which also finds the server's disks and databases (optional)")] string? monitoring_object = null,
         [Description("Maximum alerts to return (default 100, hard cap 200)")] int max_alerts = DefaultMaxAlerts,
         CancellationToken cancellationToken = default)
     {
@@ -153,8 +162,8 @@ public static class ScomTools
         [Description("Host or monitored-object name pattern, e.g. 'DC01.contoso.local' or 'SQL*'; wildcards allowed")] string object_name,
         [Description("Optional substring of the counter, e.g. 'Processor Time', 'Free Space', 'AD Replication'")] string? counter = null,
         [Description("How many hours back to look (default 24, max 720)")] int hours = DefaultHours,
-        [Description("Maximum counter series to return (default 100, hard cap 200)")] int max_series = DefaultMaxSeries,
-        [Description("Return raw samples in addition to the summary statistics")] bool include_samples = false,
+        [Description("Maximum counter series to return (default 100, hard cap 200, or 10 with include_samples)")] int max_series = DefaultMaxSeries,
+        [Description("Return raw samples in addition to the summary statistics; at most 10 series")] bool include_samples = false,
         CancellationToken cancellationToken = default)
     {
         var scom = RequireConfigured(options);
@@ -162,7 +171,7 @@ public static class ScomTools
             throw new McpException("object_name is required.");
 
         var window = Math.Clamp(hours, 1, MaxHours);
-        var maxSeries = Math.Clamp(max_series, 1, MaxSeriesCeiling);
+        var maxSeries = Math.Clamp(max_series, 1, include_samples ? MaxSeriesCeilingWithSamples : MaxSeriesCeiling);
 
         var parameters = new List<(string, object?)>
         {
@@ -371,9 +380,9 @@ public static class ScomTools
         var lists = new[] { "ManagementServers", "Agents", "GreyAgents", "InMaintenanceMode", "ComputersWithoutAgent" };
         var truncated = lists.Any(name => PsValue.GetMany(row, name).Count() > MonitoringHealthMaxRows);
 
-        // A read the SCOM role refused is reported, never rendered as a zero: "0 agents,
-        // retention 0 days, every computer without an agent" with status ok is exactly what
-        // this tool returned for a Read-Only Operator before the wrapper named its refusals.
+        // A read the SCOM role refused or that failed is reported, never rendered as a zero:
+        // "0 agents, retention 0 days, every computer without an agent" with status ok is exactly
+        // what this tool returned for a Read-Only Operator before the wrapper named its refusals.
         var unavailable = PsValue.GetMany(row, "Unavailable")
             .Select(o => o.BaseObject as string).Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s!).ToList();
         var status = call.Status.ToWire();
@@ -381,9 +390,18 @@ public static class ScomTools
         if (unavailable.Count > 0 && call.Status == ServerCallStatus.Ok)
         {
             status = "partial";
-            error = "Not readable with the service account's SCOM role (needs SCOM Administrator): " +
-                    string.Join(", ", unavailable) +
-                    ". The affected settings are null and agents/management servers carry name and health only.";
+            var failed = unavailable.Where(FailedReads.Contains).ToList();
+            var refused = unavailable.Except(failed).ToList();
+            var reasons = new List<string>();
+            if (failed.Count > 0)
+                reasons.Add($"Reading failed, so these are unknown, not zero or empty: {string.Join(", ", failed)}. {PsValue.Get<string>(row, "ReadError")}");
+            if (refused.Count > 0)
+            {
+                reasons.Add("Not readable with the service account's SCOM role (needs SCOM Administrator): " +
+                            string.Join(", ", refused) +
+                            ". The affected settings are null and agents/management servers carry name and health only.");
+            }
+            error = string.Join(" ", reasons);
         }
 
         return new GetScomMonitoringHealthResult
@@ -395,8 +413,8 @@ public static class ScomTools
             ManagementGroup = PsValue.Get<string>(row, "ManagementGroup"),
             ManagementGroupVersion = PsValue.Get<string>(row, "ManagementGroupVersion"),
             IsConnected = PsValue.Get<bool>(row, "IsConnected"),
-            AgentCount = PsValue.Get<int>(row, "AgentCount"),
-            GreyAgentCount = PsValue.Get<int>(row, "GreyAgentCount"),
+            AgentCount = PsValue.Get<int?>(row, "AgentCount"),
+            GreyAgentCount = PsValue.Get<int?>(row, "GreyAgentCount"),
             PendingAgentCount = PsValue.Get<int?>(row, "PendingAgentCount"),
             NotificationSubscriptionCount = PsValue.Get<int?>(row, "NotificationSubscriptionCount"),
             HeartbeatIntervalSeconds = PsValue.Get<int?>(row, "HeartbeatIntervalSeconds"),

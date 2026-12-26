@@ -118,6 +118,7 @@ public class GrafanaAlertTests(GrafanaServer server)
 
         Check.That(result.Notes.Any(n => n.Contains("cannot be evaluated", StringComparison.Ordinal) && n.EndsWith(": Api error ok.", StringComparison.Ordinal)), result);
         Check.That(result.Notes.Any(n => n.Contains("get no data", StringComparison.Ordinal) && n.EndsWith(": Api nodata ok.", StringComparison.Ordinal)), result);
+        Check.That(result.Notes.Any(n => n.Contains("are paused", StringComparison.Ordinal) && n.EndsWith(": Api paused.", StringComparison.Ordinal)), result);
     }
 
     [SkippableFact]
@@ -129,6 +130,6 @@ public class GrafanaAlertTests(GrafanaServer server)
 
         Check.Equal(0, result.Alerts.Count, result);
         // The concealed rule is not counted either.
-        Check.That(result.Notes.Any(n => n.StartsWith("None of the 8 readable alert rules", StringComparison.Ordinal)), result);
+        Check.That(result.Notes.Any(n => n.StartsWith("None of the 9 readable alert rules", StringComparison.Ordinal)), result);
     }
 }

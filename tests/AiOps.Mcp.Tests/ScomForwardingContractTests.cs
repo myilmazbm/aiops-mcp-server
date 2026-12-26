@@ -88,13 +88,34 @@ public class ScomForwardingContractTests
     public async Task What_scom_is_told_about_a_bad_request_is_fixed(string request, string expectedAnswer)
         => Assert.Equal(expectedAnswer, (await PostAsync(request)).Answer);
 
-    [Fact]
-    public async Task The_example_in_the_documentation_fills_every_field()
+    private static string Readme()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "deploy", "README.md")))
             dir = dir.Parent;
-        var example = File.ReadLines(Path.Combine(dir!.FullName, "deploy", "README.md"))
+        return Path.Combine(dir!.FullName, "deploy", "README.md");
+    }
+
+    /// <summary>The time SCOM gives is UTC without saying so, and ConvertTo-Json of 5.1 would take it for local time.</summary>
+    [Fact]
+    public async Task The_documented_time_conversion_works_in_windows_powershell()
+    {
+        const string Documented = "timeRaised = [datetime]::SpecifyKind($alert.TimeRaised, 'Utc').ToString('o')";
+        Assert.Contains($"`{Documented}`", await File.ReadAllTextAsync(Readme()));
+
+        var (_, body, errors) = await WindowsPowerShellProcess.RunAsync(
+            "$alert = [pscustomobject]@{ TimeRaised = [datetime]'2026-07-06T09:30:00' }; "
+            + $"@{{ alertName = 'x'; {Documented} }} | ConvertTo-Json -Compress");
+        Assert.Equal("", errors);
+        var (_, queue) = await PostAsync(body);
+
+        Assert.Equal(new DateTimeOffset(2026, 7, 6, 9, 30, 0, TimeSpan.Zero), (await queue.ReadAllAsync(Timeout).FirstAsync()).TimeRaised);
+    }
+
+    [Fact]
+    public async Task The_example_in_the_documentation_fills_every_field()
+    {
+        var example = File.ReadLines(Readme())
             .Single(line => line.StartsWith('{') && line.Contains("\"alertName\"", StringComparison.Ordinal));
 
         var (answer, queue) = await PostAsync(example);

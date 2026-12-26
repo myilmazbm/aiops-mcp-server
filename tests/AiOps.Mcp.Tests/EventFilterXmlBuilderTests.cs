@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using System.Xml;
 using AiOps.Mcp.Tools.GetEvents;
 
@@ -80,5 +81,38 @@ public class EventFilterXmlBuilderTests
 
         Assert.Contains("@SystemTime>='2026-07-01T10:00:00.000Z'", SelectText(xml));
         Assert.Contains("@SystemTime<='2026-07-01T12:30:00.000Z'", SelectText(xml));
+    }
+
+    [Fact]
+    public void Many_event_ids_are_spread_over_several_selects()
+    {
+        // Measured on Windows Server 2025: with a level and the time window, 22 IDs in one Select are rejected.
+        const int accepted = 21;
+        var ids = Enumerable.Range(4600, 40).ToArray();
+
+        var doc = new XmlDocument();
+        doc.LoadXml(EventFilterXmlBuilder.Build("Security", [.. ids, 4600], 2, Start, End, null));
+        Assert.Single(doc.SelectNodes("/QueryList/Query")!);
+        var selects = doc.SelectNodes("/QueryList/Query/Select")!.Cast<XmlNode>().ToList();
+
+        Assert.All(selects, s =>
+        {
+            Assert.Equal("Security", s.Attributes!["Path"]!.Value);
+            Assert.InRange(Regex.Count(s.InnerText, "EventID="), 1, accepted);
+            Assert.EndsWith(
+                " and Level=2 and TimeCreated[@SystemTime>='2026-07-01T10:00:00.000Z' and @SystemTime<='2026-07-01T12:30:00.000Z']]]",
+                s.InnerText);
+        });
+        Assert.Equal(ids, selects.SelectMany(s => Regex.Matches(s.InnerText, @"EventID=(\d+)")).Select(m => int.Parse(m.Groups[1].Value)));
+    }
+
+    [Theory]
+    [InlineData(4, "(Level=4 or Level=0)")] // audit events, for example, have level 0 and are shown as Information
+    [InlineData(2, "Level=2")]
+    public void Information_covers_the_events_that_windows_shows_as_information(int level, string expected)
+    {
+        var xml = EventFilterXmlBuilder.Build("System", null, level, Start, End, null);
+
+        Assert.StartsWith($"*[System[{expected} and TimeCreated[", SelectText(xml));
     }
 }

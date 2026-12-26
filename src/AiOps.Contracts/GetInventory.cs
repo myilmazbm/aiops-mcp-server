@@ -7,7 +7,7 @@ public sealed record GetInventoryResult
     /// <summary>ok | partial | unreachable | error</summary>
     public required string Status { get; init; }
 
-    /// <summary>Per-section error messages for sections that failed.</summary>
+    /// <summary>Per-section error messages for sections that failed or are incomplete.</summary>
     public IReadOnlyDictionary<string, string>? SectionErrors { get; init; }
 
     /// <summary>Sections whose row count hit the hard cap and were cut off.</summary>

@@ -169,6 +169,14 @@
       "id": 12,
       "gridPos": { "h": 8, "w": 8, "x": 0, "y": 25 },
       "libraryPanel": { "uid": "apitest-library", "name": "Shared numbers" }
+    },
+    {
+      "id": 13,
+      "title": "Minimum step",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 25 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "refId": "A", "expr": "vector($__interval_ms)", "interval": "1m", "range": true }]
     }
   ]
 }

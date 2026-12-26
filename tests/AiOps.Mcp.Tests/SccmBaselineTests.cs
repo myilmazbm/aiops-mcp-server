@@ -84,6 +84,28 @@ public sealed class SccmBaselineTests : IDisposable
     public async Task Anything_else_is_not_compliant(string steps)
         => Assert.Equal("NonCompliant", await DetectAsync(steps));
 
+    [Theory]
+    [InlineData("$folders[$transcripts].Owner = 'S-1-5-18'")]
+    // Some servers let an administrator own what he creates. The account that runs the script, and
+    // the one that registered an endpoint here before and therefore owns the module folder too.
+    [InlineData("$folders[$parent].Owner = $folders[$transcripts].Owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value")]
+    [InlineData("$folders[$module] = New-Folder $somebody; $folders[$parent].Owner = $folders[$transcripts].Owner = $somebody")]
+    public async Task Registering_again_takes_over_the_transcript_folder_of_an_administrator(string owner)
+        => Assert.Equal("Compliant", await DetectAsync($"Register; {owner}; Register; if ($folders[$transcripts].Owner -ne $administrators) {{ throw 'the owner is still another account' }}"));
+
+    [Theory]
+    // C:\ProgramData lets every local user create a folder, or a link to one of his own.
+    [InlineData("$folders[$parent].Owner = $somebody")]
+    [InlineData("$folders[$transcripts].Owner = $somebody")]
+    [InlineData("$folders[$parent].Attributes = 'Directory, ReparsePoint'")]
+    [InlineData("$folders[$transcripts].Attributes = 'Directory, ReparsePoint'")]
+    [InlineData("$folders[$transcripts].PSIsContainer = $false")]
+    // A typing error, or no domain controller that answers.
+    [InlineData("$global:unknownPrincipal = $true")]
+    public async Task A_refused_registration_leaves_the_working_endpoint_alone(string reason)
+        => Assert.Equal("Compliant", await DetectAsync(
+            $"Register; {reason}; $global:changed = $false; try {{ Register; throw 'registered' }} catch {{ if (\"$_\" -notlike '*the endpoint was not changed*') {{ throw }} }}; if ($global:changed) {{ throw 'the endpoint was changed' }}"));
+
     [Fact]
     public async Task A_domain_controller_is_compliant_and_never_registered()
         => Assert.Equal("Compliant", await DetectAsync(
@@ -101,7 +123,8 @@ public sealed class SccmBaselineTests : IDisposable
             $registered = "$sandbox\SessionConfig\AIOpsReader.pssc"
             $env:ProgramFiles = "$sandbox\Program Files"
             $module     = "$env:ProgramFiles\WindowsPowerShell\Modules\AIOpsJea"
-            $transcripts = 'C:\ProgramData\AIOps\Transcripts'
+            $parent     = 'C:\ProgramData\AIOps'
+            $transcripts = "$parent\Transcripts"
             $global:productType = 3
             $null = New-Item -ItemType Directory "$sandbox\SessionConfig", $stage
             Copy-Item '{{RepoFile("deploy/jea/AIOpsReader.psrc")}}', '{{RepoFile("deploy/jea/AIOpsReader.pssc")}}', '{{RepoFile("deploy/jea/Register-AIOpsReader.ps1")}}' $stage
@@ -110,8 +133,8 @@ public sealed class SccmBaselineTests : IDisposable
 
             # Like the real cmdlets: registration copies the file, and a query evaluates the copy, which
             # ends in an error that -ErrorAction does not silence when it is damaged, and returns its path.
-            function Register-PSSessionConfiguration { param($Name, $Path, [switch]$Force) Copy-Item -LiteralPath $Path $registered; $global:endpoint = $true }
-            function Unregister-PSSessionConfiguration { param($Name, [switch]$Force) Remove-Item $registered; $global:endpoint = $false }
+            function Register-PSSessionConfiguration { param($Name, $Path, [switch]$Force) Copy-Item -LiteralPath $Path $registered; $global:endpoint = $global:changed = $true }
+            function Unregister-PSSessionConfiguration { param($Name, [switch]$Force) Remove-Item $registered; $global:endpoint = $false; $global:changed = $true }
             function Get-PSSessionConfiguration {
                 [CmdletBinding()] param($Name)
                 if (-not $global:endpoint) { Write-Error "No session configuration matches criteria '$Name'."; return }
@@ -125,18 +148,39 @@ public sealed class SccmBaselineTests : IDisposable
                 -not $global:invalidConfiguration -and (Microsoft.PowerShell.Core\Test-PSSessionConfigurationFile -Path $Path)
             }
 
-            # The transcript folder has a fixed path outside the sandbox: pretend it is there. The
-            # endpoint is looked up on the WSMan: drive.
+            # The transcript folder and its parent have fixed paths outside the sandbox: pretend they are
+            # there. The endpoint is looked up on the WSMan: drive.
+            function New-Folder($owner) {
+                [pscustomobject]@{ PSIsContainer = $true; Attributes = [System.IO.FileAttributes]::Directory; Owner = $owner } |
+                    Add-Member -PassThru -MemberType ScriptMethod -Name GetAccessControl -Value {
+                        $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+                        $acl.SetOwner([System.Security.Principal.SecurityIdentifier]$this.Owner)
+                        $acl
+                    } |
+                    Add-Member -PassThru -MemberType ScriptMethod -Name SetAccessControl -Value {
+                        param($acl)
+                        $this.Owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+                    }
+            }
+            $administrators = 'S-1-5-32-544'
+            $somebody       = 'S-1-5-21-1-2-3-1001'
+            $folders        = @{ $parent = New-Folder $administrators; $transcripts = New-Folder $administrators }
             function Test-Path {
                 param([Parameter(Position = 0)] $Path, $LiteralPath, $PathType)
-                if ($Path -eq $transcripts) { $true }
+                if ($folders.ContainsKey("$Path$LiteralPath")) { $true }
                 elseif ($LiteralPath -eq 'WSMan:\localhost\Plugin\AIOpsReader') { [bool]$global:endpoint }
                 else { Microsoft.PowerShell.Management\Test-Path @PSBoundParameters }
             }
             function Get-Item {
                 param([Parameter(Position = 0)] $Path, $LiteralPath, [switch]$Force)
-                if ($LiteralPath -ne $transcripts) { return Microsoft.PowerShell.Management\Get-Item @PSBoundParameters }
-                [pscustomobject]@{} | Add-Member -MemberType ScriptMethod -Name SetAccessControl -Value { param($acl) } -PassThru
+                if ($folders.ContainsKey("$LiteralPath")) { $folders["$LiteralPath"] } else { Microsoft.PowerShell.Management\Get-Item @PSBoundParameters }
+            }
+            # The principals here do not exist, and a name must not be looked up on the network.
+            function New-Object {
+                param([Parameter(Position = 0)] $TypeName, [Parameter(Position = 1)] $ArgumentList)
+                if ($TypeName -ne 'System.Security.Principal.NTAccount') { return Microsoft.PowerShell.Utility\New-Object @PSBoundParameters }
+                if ($global:unknownPrincipal) { [pscustomobject]@{} | Add-Member -PassThru -MemberType ScriptMethod -Name Translate -Value { throw 'no such account' } }
+                else { [System.Security.Principal.SecurityIdentifier]'S-1-5-32-545' }
             }
 
             function Register { $null = & "$stage\Register-AIOpsReader.ps1" -Principal '{{CodeGeneration.EscapeSingleQuotedStringContent(principal)}}' -WarningAction SilentlyContinue }

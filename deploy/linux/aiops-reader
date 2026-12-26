@@ -413,7 +413,8 @@ service_files() {
 }
 
 # A dpkg system can carry the rpm tool and the other way round, so the one with a package
-# database decides.
+# database decides. sort has no limit of its own: it starts together with the tool and has to
+# outlast it.
 software() {
   if [[ -s /var/lib/dpkg/status ]]; then
     # shellcheck disable=SC2016  # the fields are for dpkg-query, not for bash
@@ -423,7 +424,7 @@ software() {
   else
     run 15 rpm --query --all \
       --queryformat '%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\t%{VENDOR}\t%{INSTALLTIME}\t\n'
-  fi | named | run 5 sort
+  fi | named | sort
 }
 
 # The owning process of a socket is visible to root only. The user id is not, and neither is
@@ -455,7 +456,8 @@ dns() {
   if [[ -r /run/systemd/resolve/resolv.conf ]] && run 2 grep -qE '^nameserver[[:space:]]+127\.0\.0\.53' "$file"; then
     file=/run/systemd/resolve/resolv.conf
   fi
-  run 2 grep -E '^(nameserver|search|domain)[[:space:]]' "$file"
+  # 1 is "no match": a server without DNS.
+  run 2 grep -E '^(nameserver|search|domain)[[:space:]]' "$file" || (( $? == 1 ))
 }
 
 timers() {

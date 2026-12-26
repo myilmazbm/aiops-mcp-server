@@ -120,6 +120,23 @@ public class InventorySummaryBuilderTests
     }
 
     [Fact]
+    public void Many_programs_do_not_push_out_the_short_lists()
+    {
+        var summary = InventorySummaryBuilder.Build(Empty() with
+        {
+            Services = Enumerable.Range(0, 98).Select(i => new ServiceDto { Name = $"svc{i}", DisplayName = $"Service with an ordinary name {i}", Status = "Running" }).ToList(),
+            Software = Enumerable.Range(0, 200).Select(i => new SoftwareDto { Name = $"Program with a name of ordinary length, component {i}", Version = "10.0.1234.5" }).ToList(),
+            Ports = [new ListeningPortDto { Port = 1433, Address = "::", ProcessName = "sqlservr" }],
+            Gpo = [new GpoDto { Name = "Baseline Policy" }],
+            Hotfix = [new HotfixDto { Id = "KB5044281" }],
+            Certs = [new CertificateDto { Thumbprint = "ABC", Subject = "CN=sql01" }],
+        });
+
+        Assert.All(["1433 (sqlservr)", "Baseline Policy", "KB5044281", "CN=sql01"], text => Assert.Contains(text, summary, StringComparison.Ordinal));
+        Assert.True(summary.Length <= InventorySummaryBuilder.MaxLength);
+    }
+
+    [Fact]
     public void Output_never_exceeds_the_length_cap()
     {
         var software = Enumerable.Range(0, 400)

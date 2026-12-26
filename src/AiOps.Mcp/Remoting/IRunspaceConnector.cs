@@ -26,8 +26,21 @@ public sealed class WsmanRunspaceConnector(IOptions<RemotingOptions> options) : 
             OperationTimeout = _options.PerServerTimeoutSeconds * 1000,
         };
 
-        var runspace = RunspaceFactory.CreateRunspace(connectionInfo);
-        runspace.Open();
-        return runspace;
+        return Open(RunspaceFactory.CreateRunspace(connectionInfo));
+    }
+
+    internal static Runspace Open(Runspace runspace)
+    {
+        try
+        {
+            runspace.Open();
+            return runspace;
+        }
+        catch
+        {
+            // Nobody else knows this runspace, and one that is not disposed is never released.
+            try { runspace.Dispose(); } catch { /* the reason Open failed matters more */ }
+            throw;
+        }
     }
 }

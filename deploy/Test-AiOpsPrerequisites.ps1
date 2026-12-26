@@ -19,15 +19,17 @@
       - optional: Linux servers (TCP port, host key on file, ssh.exe, key file permissions) and the
         Zabbix and Grafana endpoints with their token files
       - the allow-lists contain exact IP addresses (the service compares them as text)
-      - the install directory's parent exists, the port is free, the publish folder is usable
+      - the install directory can be created or upgraded, the port is free, the publish folder is usable
 
     WHAT THE REMOTE CHECKS CAN AND CANNOT PROVE
     Every network check runs as YOU, the operator - not as the gMSA. TCP checks are therefore
     valid for the host (the firewall appliances filter by source address, not by account). The
     session-configuration check shows that the endpoint EXISTS: a server that knows the
     configuration answers "access denied" to anyone but its principal, and that answer is
-    reported as PASS. Whether the gMSA itself is let in (and has its SQL and SCOM roles) is
-    only proven once the service runs - see deploy/README.md, Quick start step 8.
+    reported as PASS. To someone who is not an administrator of that server WinRM gives the same
+    answer for every name; then the check is a WARN and shows nothing. Whether the gMSA itself is
+    let in (and has its SQL and SCOM roles) is only proven once the service runs - see
+    deploy/README.md, Quick start step 8.
 
 .PARAMETER ServiceAccount
     The gMSA the service will run as: 'DOMAIN\gMSA-AIOps$'.
@@ -119,28 +121,44 @@ function Test-TcpPort {
     }
 }
 
-# Does a JEA session configuration answer on the server? Runs as the operator: "access denied"
-# means WinRM found the configuration and its ACL refused the caller, which is the expected
-# answer for anyone but the principal; a missing configuration is an invalid resource URI.
-# The error IDs are not localized. Opening (and at once closing) a session changes nothing.
-function Test-SessionConfiguration {
-    param([string]$Server, [string]$ConfigurationName, [string]$CheckName, [string]$HowToFix)
+# Opens a session and closes it at once, which changes nothing. Returns the error, or $null.
+function Get-SessionError {
+    param([string]$Server, [string]$ConfigurationName)
     $session = $null
     try {
         $option  = New-PSSessionOption -OpenTimeout ($TimeoutSeconds * 1000) -OperationTimeout ($TimeoutSeconds * 1000)
         $session = New-PSSession -ComputerName $Server -Port $WinRmPort -ConfigurationName $ConfigurationName -SessionOption $option -ErrorAction Stop
-        Write-Check PASS $CheckName "answers (a session opened for $operatorName; this does not prove the gMSA's access)"
+        return $null
     } catch {
-        $errorId = [string]$_.FullyQualifiedErrorId
-        if ($errorId -like 'AccessDenied*') {
-            Write-Check PASS $CheckName "answers (refused $operatorName, as expected for anyone but the principal; this does not prove the gMSA's access)"
-        } elseif ($errorId -like 'InvalidResourceUri*') {
-            Write-Check FAIL $CheckName "WinRM answers but has no session configuration named $ConfigurationName. $HowToFix"
-        } else {
-            Write-Check FAIL $CheckName "probe failed as ${operatorName}: $($_.Exception.Message)"
-        }
+        return $_
     } finally {
         if ($session) { Remove-PSSession -Session $session -Confirm:$false -ErrorAction SilentlyContinue }
+    }
+}
+
+# Does a JEA session configuration answer on the server? Runs as the operator: "access denied"
+# means WinRM found the configuration and its ACL refused the caller, which is the expected
+# answer for anyone but the principal; a missing configuration is an invalid resource URI. A caller
+# who is not an administrator of the server gets "access denied" for a missing one as well, so a
+# name that cannot exist tells the two apart. The error IDs are not localized.
+function Test-SessionConfiguration {
+    param([string]$Server, [string]$ConfigurationName, [string]$CheckName, [string]$HowToFix)
+    $failure = Get-SessionError -Server $Server -ConfigurationName $ConfigurationName
+    if (-not $failure) {
+        Write-Check PASS $CheckName "answers (a session opened for $operatorName; this does not prove the gMSA's access)"
+    } elseif ($failure.FullyQualifiedErrorId -like 'InvalidResourceUri*') {
+        Write-Check FAIL $CheckName "WinRM answers but has no session configuration named $ConfigurationName. $HowToFix"
+    } elseif ($failure.FullyQualifiedErrorId -notlike 'AccessDenied*') {
+        Write-Check FAIL $CheckName "probe failed as ${operatorName}: $($failure.Exception.Message)"
+    } else {
+        $other = Get-SessionError -Server $Server -ConfigurationName "AIOpsProbe-$([guid]::NewGuid())"
+        if ($other.FullyQualifiedErrorId -like 'InvalidResourceUri*') {
+            Write-Check PASS $CheckName "answers (refused $operatorName, as expected for anyone but the principal; this does not prove the gMSA's access)"
+        } elseif ($other.FullyQualifiedErrorId -like 'AccessDenied*') {
+            Write-Check WARN $CheckName "WinRM refuses $operatorName for every name, so this does not show whether the endpoint exists. Run the preflight as an administrator of that server"
+        } else {
+            Write-Check WARN $CheckName "refused $operatorName, and a second probe that would show whether the endpoint exists failed: $($other.Exception.Message)"
+        }
     }
 }
 
@@ -205,8 +223,9 @@ function Test-SecretFile {
     }
 }
 
-# The certificate as the service will judge it. A root certificate that was imported for the
-# current user satisfies the handshake here, but the service only has the stores of the machine.
+# The certificate as the service will judge it: with the stores of the machine, because a root
+# certificate imported for the current user does not help the service, and with the certificates the
+# server sends along. The handshake only collects those; nothing is sent over the connection.
 function Test-Certificate {
     param([string]$Name, [System.Uri]$Uri)
     $client = New-Object System.Net.Sockets.TcpClient
@@ -214,17 +233,34 @@ function Test-Certificate {
     # Whatever the system offers; before Windows Server 2019 .NET cannot be asked for that.
     $protocols = [System.Security.Authentication.SslProtocols]::None
     if ([Environment]::OSVersion.Version.Build -lt 17763) { $protocols = [System.Security.Authentication.SslProtocols]::Tls12 }
+    $seen    = @{}
+    $collect = {
+        param($from, $certificate, $sent, $errors)
+        $seen.WrongName = [bool]($errors -band [System.Net.Security.SslPolicyErrors]::RemoteCertificateNameMismatch)
+        # Copies: the originals do not outlive the handshake.
+        $seen.Certificates = @($sent.ChainPolicy.ExtraStore | ForEach-Object { New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (, $_.RawData) })
+        return $true
+    }
     try {
         $client.Connect($Uri.Host, $Uri.Port)
         $client.ReceiveTimeout = $client.SendTimeout = $TimeoutSeconds * 1000
-        $tls = New-Object System.Net.Security.SslStream($client.GetStream(), $false)
+        $tls = New-Object System.Net.Security.SslStream($client.GetStream(), $false, [System.Net.Security.RemoteCertificateValidationCallback]$collect)
         $tls.AuthenticateAsClient($Uri.Host, $null, $protocols, $false)
         $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain($true)
         $chain.ChainPolicy.RevocationMode = 'NoCheck'
-        if ($chain.Build((New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($tls.RemoteCertificate)))) {
+        [void]$chain.ChainPolicy.ApplicationPolicy.Add((New-Object System.Security.Cryptography.Oid('1.3.6.1.5.5.7.3.1')))   # server authentication
+        foreach ($certificate in $seen.Certificates) { [void]$chain.ChainPolicy.ExtraStore.Add($certificate) }
+        if ($seen.WrongName) {
+            Write-Check FAIL $Name "the certificate is not for the name $($Uri.Host)"
+        } elseif ($chain.Build((New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($tls.RemoteCertificate)))) {
             Write-Check PASS $Name "trusted, valid until $([datetime]::Parse($tls.RemoteCertificate.GetExpirationDateString()).ToString('yyyy-MM-dd'))"
         } else {
-            Write-Check FAIL $Name 'trusted for you but not for this machine; import the root certificate into Cert:\LocalMachine\Root'
+            $states = @($chain.ChainStatus | ForEach-Object { [string]$_.Status })
+            $issuer = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Issuer
+            $remedy = ''
+            if ($states -contains 'UntrustedRoot') { $remedy = "; import the root certificate '$issuer' into Cert:\LocalMachine\Root" }
+            if ($states -contains 'PartialChain')  { $remedy = "; the certificate of '$issuer' is missing. If it is the root, import it into Cert:\LocalMachine\Root, otherwise let the server send it or import it into Cert:\LocalMachine\CA" }
+            Write-Check FAIL $Name "not trusted on this machine ($($states -join ', '))$remedy"
         }
     } catch {
         $inner = $_.Exception
@@ -302,12 +338,13 @@ if ($ServiceAccount -match '[<>]' -or $ServiceAccount -notmatch '^[^\\]+\\[^\\]+
 
 $sqlTarget = $SqlServer -replace '^(?i)tcp:', ''
 $sqlPort   = 1433
+$sqlFixed  = $false
 $sqlNamed  = $false
 if ($sqlTarget -match '^(?<h>[^,]+),(?<p>\d+)$') {
-    $sqlTarget = $Matches['h']; $sqlPort = [int]$Matches['p']
+    $sqlTarget = $Matches['h']; $sqlPort = [int]$Matches['p']; $sqlFixed = $true
 }
 if ($sqlTarget -match '^(?<h>[^\\]+)\\') {
-    $sqlNamed  = ($sqlPort -eq 1433)
+    $sqlNamed  = -not $sqlFixed
     $sqlTarget = $Matches['h']
 }
 if ($SqlServer -match '[<>]') {
@@ -413,7 +450,10 @@ if (@($AlertSourceIps).Count -gt 0) { Test-IpList -Name 'AlertSourceIps' -Values
 
 $installParent = $null
 try { $installParent = Split-Path -Parent ([System.IO.Path]::GetFullPath($InstallDir)) } catch { $installParent = $null }
-if (Test-Path -LiteralPath $InstallDir -PathType Container) {
+$problem = Get-InstallFolderProblem -InstallDir $InstallDir -PublishDir $PublishDir
+if ($problem) {
+    Write-Check FAIL 'Install directory' $problem
+} elseif (Test-Path -LiteralPath $InstallDir -PathType Container) {
     Write-Check PASS 'Install directory' "$InstallDir exists (the installer will upgrade it and keep appsettings.Production.json and logs)"
 } elseif ($installParent -and (Test-Path -LiteralPath $installParent -PathType Container)) {
     Write-Check PASS 'Install directory' "$InstallDir will be created under $installParent"

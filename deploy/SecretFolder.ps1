@@ -1,6 +1,6 @@
 # Functions for the folder that holds the API tokens, the SSH key and the known-hosts file of the
-# MCP host. Dot-sourced by Set-AiOpsSecret.ps1, New-AiOpsSshKey.ps1 and Test-AiOpsPrerequisites.ps1;
-# running it alone does nothing.
+# MCP host, and for the install folder. Dot-sourced by Set-AiOpsSecret.ps1, New-AiOpsSshKey.ps1,
+# Install-AiOpsMcp.ps1 and Test-AiOpsPrerequisites.ps1; running it alone does nothing.
 #
 # Ordinary users may create folders in C:\ProgramData and stay in control of what they create. Whoever
 # created AiOpsMcp\secrets before the administrator did could later swap the known-hosts file or
@@ -34,15 +34,24 @@ function Set-SecretAcl {
     }
 }
 
-# Can an ordinary user replace this file, or a file in this folder? Returns the reason, or $null.
-# Looks at the path itself and at the folders above it, up to ProgramData or the drive.
-function Get-SecretPathProblem {
-    param([Parameter(Mandatory = $true)] [string]$Path)
+# The owner of a file or folder can always change its permissions. Returns the name of an owner other
+# than SYSTEM, Administrators, TrustedInstaller and the caller, or $null.
+function Get-ForeignOwner {
+    param([Parameter(Mandatory = $true)] $Acl)
     $trusted = @(
         'S-1-5-18', 'S-1-5-32-544'
         'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'   # TrustedInstaller
         [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     )
+    $owner = $Acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($trusted -contains $owner) { return $null }
+    try { return $Acl.GetOwner([System.Security.Principal.NTAccount]).Value } catch { return $owner }
+}
+
+# Can an ordinary user replace this file, or a file in this folder? Returns the reason, or $null.
+# Looks at the path itself and at the folders above it, up to ProgramData or the drive.
+function Get-SecretPathProblem {
+    param([Parameter(Mandatory = $true)] [string]$Path)
     # Everyone, INTERACTIVE, Authenticated Users, Users, Domain Users
     $everybody = '^(S-1-1-0|S-1-5-4|S-1-5-11|S-1-5-32-545|S-1-5-21-[\d-]+-513)$'
     # Delete, delete children, change permissions, take ownership, generic all and generic write.
@@ -53,11 +62,8 @@ function Get-SecretPathProblem {
     $strict  = $true
     while ($current -and (Split-Path -Parent $current) -and $current -ne $env:ProgramData) {
         try { $acl = Get-Acl -LiteralPath $current -ErrorAction Stop } catch { return "the permissions of $current cannot be read: $($_.Exception.Message)" }
-        $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-        if ($trusted -notcontains $owner) {
-            try { $owner = $acl.GetOwner([System.Security.Principal.NTAccount]).Value } catch { Write-Verbose "No name for $owner." }
-            return "$current belongs to $owner, who can change what is in it"
-        }
+        $owner = Get-ForeignOwner $acl
+        if ($owner) { return "$current belongs to $owner, who can change what is in it" }
 
         $forbidden = $replace
         if ($strict) { $forbidden = $write }
@@ -101,4 +107,34 @@ function Initialize-SecretFolder {
     if ($problem) {
         throw "$Path cannot hold secrets: $problem. Look at what is in it. If nothing in it is needed, remove the folder and run this again, which creates it with the right permissions; otherwise restrict it to SYSTEM, Administrators and the service account."
     }
+}
+
+# Why Install-AiOpsMcp.ps1 may not install into this folder, or $null. It mirrors the package into it,
+# which deletes everything else there except the logs and the configuration.
+function Get-InstallFolderProblem {
+    param([Parameter(Mandatory = $true)] [string]$InstallDir, [string]$PublishDir)
+    if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) { return $null }
+    if ($PublishDir -and (Test-Path -LiteralPath $PublishDir)) {
+        $package, $target = $PublishDir, $InstallDir |
+            ForEach-Object { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($_).TrimEnd('\') }
+        if ($package.StartsWith("$target\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            return "$package is inside $target, where the installer deletes everything before it copies. Extract the package somewhere else"
+        }
+    }
+    try {
+        $known = @((Join-Path $InstallDir 'AiOps.Mcp.exe'), (Join-Path $InstallDir 'appsettings.Production.json') |
+            Where-Object { Test-Path -LiteralPath $_ })
+        if (-not $known -and (Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction Stop | Where-Object { $_.Name -ne 'logs' })) {
+            return "$InstallDir holds something else, and the installer deletes everything in its folder that is not part of the package. Give it a folder of its own, or empty this one if it is left over from a failed first install"
+        }
+        # Whoever prepared the folder before the administrator did could change its permissions back, and
+        # an existing configuration names programs and addresses the service uses.
+        foreach ($path in @($InstallDir) + $known) {
+            $owner = Get-ForeignOwner (Get-Acl -LiteralPath $path -ErrorAction Stop)
+            if ($owner) {
+                return "$path belongs to $owner, who can change what is in it. Look through $InstallDir, above all appsettings.Production.json. If nothing in it is needed, delete the folder; otherwise run: icacls `"$InstallDir`" /setowner *S-1-5-32-544 /T; icacls `"$InstallDir`" /reset /T"
+            }
+        }
+    } catch { return "$InstallDir cannot be read: $($_.Exception.Message)" }
+    return $null
 }

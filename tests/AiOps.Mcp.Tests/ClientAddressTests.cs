@@ -1,5 +1,7 @@
 using System.Net;
+using System.Text;
 using AiOps.Mcp.Http;
+using Microsoft.Extensions.Configuration;
 
 namespace AiOps.Mcp.Tests;
 
@@ -47,4 +49,25 @@ public class ClientAddressTests
         // read as "not in the deny set, therefore fine".
         Assert.False(ClientAddress.IsAllowed(null, ["10.0.0.5"]));
     }
+
+    private static IConfiguration Settings(string json)
+        => new ConfigurationBuilder().AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(json))).Build();
+
+    [Theory]
+    [InlineData("""{"Mcp":{"AllowedClientIps":"192.0.2.5"}}""", "Mcp:AllowedClientIps")]
+    [InlineData("""{"Alerts":{"AllowedSourceIps":"192.0.2.5"}}""", "Alerts:AllowedSourceIps")]
+    public void An_allow_list_written_as_a_single_value_is_refused(string json, string key)
+    {
+        // The configuration binder ignores it, and an empty list would admit everybody.
+        var error = Assert.Throws<InvalidOperationException>(() => ClientAddress.RequireLists(Settings(json)));
+
+        Assert.Contains(key, error.Message);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"Mcp":{"AllowedClientIps":[]},"Alerts":{"AllowedSourceIps":[]}}""")]
+    [InlineData("""{"Mcp":{"AllowedClientIps":["192.0.2.5"]},"Alerts":{"AllowedSourceIps":["192.0.2.6"]}}""")]
+    public void A_real_or_missing_allow_list_is_accepted(string json)
+        => ClientAddress.RequireLists(Settings(json));
 }

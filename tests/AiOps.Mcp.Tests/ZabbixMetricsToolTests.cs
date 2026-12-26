@@ -211,6 +211,21 @@ public class ZabbixMetricsToolTests
     }
 
     [Fact]
+    public async Task A_failed_read_is_reported_next_to_a_cut_one()
+    {
+        var full = "[" + string.Join(",", Enumerable.Repeat(Value("1", End - 60, "5"), ZabbixMetricsTool.MaxRowsPerRequest + 1)) + "]";
+        var zabbix = Zabbix(Item("1", trends: "0"), Item("2")).On("history.get", full)
+            .On("trend.get", _ => new JsonApiResult { Status = ServerCallStatus.Unreachable, Error = "No response within 30 s" });
+
+        var result = await Read(zabbix, hours: 24);
+
+        // Without the second message "last_value" would say that nothing is stored for item 2.
+        Assert.Equal(("partial", "last_value"), (result.Status, result.Series[1].Source));
+        Assert.Contains("firstSampleAt", result.Error);
+        Assert.Contains("No response within 30 s.", result.Error);
+    }
+
+    [Fact]
     public async Task Trend_requests_are_split_so_that_their_limit_is_never_reached()
     {
         var zabbix = Zabbix(Enumerable.Range(0, 100).Select(i => Item(i.ToString(CultureInfo.InvariantCulture), history: "0")).ToArray());

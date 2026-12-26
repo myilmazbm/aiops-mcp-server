@@ -154,6 +154,9 @@ public static partial class GrafanaAlertsTool
         Add("cannot be evaluated and count as normal, so they cannot alert", rules.Where(r => HasNormal(r.Rule, "Error")
             || (r.Rule.Str("health") == "error" && !r.Rule.Items("alerts").Any(i => States.Contains(StateOf(i).State, StringComparer.Ordinal)))));
         Add("get no data and are set to count that as normal", rules.Where(r => HasNormal(r.Rule, "NoData")));
+        // Otherwise a paused rule looks healthy. Before 12.1 there is no "isPaused", only the missing evaluation tells.
+        Add("are paused or have not been evaluated yet, so they cannot alert", rules.Where(r => r.Rule.Str("type") != "recording"
+            && (r.Rule.Flag("isPaused") || (!r.Rule.Items("alerts").Any() && r.Rule.Str("lastEvaluation") is { } evaluated && ParseTime(evaluated) is null))));
 
         static bool HasNormal(JsonElement rule, string reason) => rule.Items("alerts").Select(StateOf)
             .Any(s => s.State == "normal" && s.Reason?.StartsWith(reason, StringComparison.OrdinalIgnoreCase) == true);

@@ -11,6 +11,7 @@ namespace AiOps.Mcp.Tests;
 public class ScomWebhookHandlerTests
 {
     private readonly AlertsOptions _options = new();
+    private readonly LogCapture _log = new();
     private AlertQueue _queue = null!;
 
     private async Task<(int StatusCode, MonitoringAlert? Queued)> Post(
@@ -25,7 +26,7 @@ public class ScomWebhookHandlerTests
         context.Connection.RemoteIpAddress = remoteIp is null ? null : IPAddress.Parse(remoteIp);
 
         var result = await ScomWebhookHandler.HandleAsync(
-            context, _queue, Options.Create(_options), NullLoggerFactory.Instance);
+            context, _queue, Options.Create(_options), _log);
 
         var statusCode = ((Microsoft.AspNetCore.Http.IStatusCodeHttpResult)result).StatusCode!.Value;
 
@@ -51,6 +52,18 @@ public class ScomWebhookHandlerTests
         Assert.Equal(202, status);
         Assert.Equal("Disk full", queued!.Name);
         Assert.Equal("Error", queued.Severity);
+    }
+
+    [Theory]
+    [InlineData("2026-07-06T09:30:00Z", false)]
+    [InlineData("/Date(1783319400000)/", true)]
+    public async Task A_time_that_cannot_be_read_is_logged_and_does_not_cost_the_alert(string time, bool logged)
+    {
+        var (status, queued) = await Post($$"""{"alertId":"6f1b","alertName":"Disk full","timeRaised":"{{time}}"}""");
+
+        Assert.Equal(202, status);
+        Assert.Equal(logged, queued!.TimeRaised is null);
+        Assert.Equal(logged, _log.Lines.Any(line => line.Contains("6f1b") && line.Contains("time could not be read")));
     }
 
     [Fact]

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 
 namespace AiOps.Mcp.Inventory.Search;
@@ -21,8 +22,9 @@ internal sealed partial class LiteralQuery
     private LiteralQuery(List<(string Text, Word[] Words)> phrases, bool quoted, int ignored)
         => (_phrases, Quoted, Ignored) = (phrases, quoted, ignored);
 
+    /// <param name="Open">A wildcard follows the text: "1.1.1*" is also 1.1.10.</param>
     /// <param name="Splits">The ways to read the text as the name and the version of a package.</param>
-    private readonly record struct Word(string Text, (string Name, string Version)[] Splits);
+    private readonly record struct Word(string Text, bool Open, (string Name, string Version)[] Splits);
 
     public bool Quoted { get; }
 
@@ -33,6 +35,15 @@ internal sealed partial class LiteralQuery
 
     /// <summary>The phrases that are searched, as the caller wrote them.</summary>
     public IReadOnlyList<string> Texts => _phrases.ConvertAll(p => p.Text);
+
+    /// <summary>A text has a wildcard or a comparison that is taken literally and fits nothing, whatever is stored.</summary>
+    public bool HasUnknownPattern => _phrases.Exists(p => p.Words.Any(w =>
+        w.Text.IndexOfAny(['*', '?', '<', '>', '=']) >= 0 || w.Text is [.., >= '0' and <= '9', '+']));
+
+    /// <summary>A text names a port, or is only a number, and does not say TCP.</summary>
+    public bool CanMeanUdpPort => _phrases.Exists(p => !Has(p.Words, "tcp")
+        && (Has(p.Words, "port") || Has(p.Words, "udp")
+            || p.Words is [var only] && ushort.TryParse(only.Text, NumberStyles.None, CultureInfo.InvariantCulture, out _)));
 
     public static LiteralQuery Parse(string query)
     {
@@ -58,12 +69,28 @@ internal sealed partial class LiteralQuery
         return fitting;
     }
 
+    private static bool Has(Word[] words, string text) => words.Any(w => w.Text.Equals(text, StringComparison.OrdinalIgnoreCase));
+
     private static Word[] Words(string phrase)
         => phrase.Split([' ', '\t', '\r', '\n', ',', ';', '/'], StringSplitOptions.RemoveEmptyEntries)
             // The dot at the end belongs to the sentence, the one in front to .NET.
             .Select(w => w.TrimStart(':', '?', '!', '(', ')', '"').TrimEnd('.', ':', '?', '!', '(', ')', '"'))
-            .Select(w => NotStored().Replace(w, string.Empty)).Where(w => w.Length > 0)
-            .Take(MaxWords + 1).Select(w => new Word(w, Splits(w))).ToArray();
+            .Select(w => WithoutWildcard(NotStored().Replace(w, string.Empty))).Where(w => w.Text.Length > 0)
+            // "openssl v3" is version 3, but "v8" alone is a name.
+            .Select((w, i) => i > 0 && w.Text is ['v' or 'V', >= '0' and <= '9', ..] ? w with { Text = w.Text[1..] } : w)
+            .Take(MaxWords + 1).Select(w => new Word(w.Text, w.Open, Splits(w.Text))).ToArray();
+
+    /// <summary>
+    /// "openssl*" is what the comparison does anyway. "3.*" and "openssl-*" end where the next
+    /// part begins, so they are not open: 30 is not "3.*".
+    /// </summary>
+    private static (string Text, bool Open) WithoutWildcard(string word)
+    {
+        if (!word.EndsWith('*'))
+            return (word, false);
+        var text = word.TrimEnd('*');
+        return (text.TrimEnd('.', '-'), text is [.., not ('.' or '-')]);
+    }
 
     /// <summary>
     /// "java-17-openjdk-17.0.9" is how rpm writes a package and its version. Any hyphen before a
@@ -77,11 +104,11 @@ internal sealed partial class LiteralQuery
 
     private static bool Fits(Word word, string name, string? version)
     {
-        if (Fits(word.Text, name, version))
+        if (Fits(word.Text, word.Open, name, version))
             return true;
         foreach (var split in word.Splits)
         {
-            if (Fits(split.Name, name, version) && Fits(split.Version, name, version))
+            if (Fits(split.Name, open: false, name, version) && Fits(split.Version, word.Open, name, version))
                 return true;
         }
 
@@ -92,7 +119,7 @@ internal sealed partial class LiteralQuery
     /// A word that starts with a digit is a number: "80" must not fit 8080, nor "3" version 1.3.
     /// It stands alone in the name or begins the version after the epoch: "5" is not Docker 5:24.0.7.
     /// </summary>
-    private static bool Fits(string word, string name, string? version)
+    private static bool Fits(string word, bool open, string name, string? version)
     {
         if (!char.IsAsciiDigit(word[0]))
             return name.Contains(word, StringComparison.OrdinalIgnoreCase);
@@ -108,7 +135,7 @@ internal sealed partial class LiteralQuery
         var start = version.IndexOf(':') + 1;
         return version.AsSpan(start).StartsWith(word, StringComparison.OrdinalIgnoreCase) && Ends(version, start + word.Length);
 
-        static bool Ends(string text, int index) => index == text.Length || !char.IsAsciiDigit(text[index]);
+        bool Ends(string text, int index) => open || index == text.Length || !char.IsAsciiDigit(text[index]);
     }
 
     /// <summary>
@@ -120,8 +147,9 @@ internal sealed partial class LiteralQuery
 
     /// <summary>
     /// What advisories and dnf write but the snapshot does not have: the architecture, and the
-    /// epoch, which the Linux role reads from dpkg but not from rpm.
+    /// epoch, which the Linux role reads from dpkg but not from rpm. Also the "x" of "3.x" and a
+    /// wildcard in front of a name, which the comparison implies; in front of a number it does not.
     /// </summary>
-    [GeneratedRegex(@"(?<=^|-)\d+:(?=\d)|\.(?:x86_64|noarch|aarch64|i686|ppc64le|s390x)$")]
+    [GeneratedRegex(@"^\*+(?![\d.])|(?<=\d)(?:\.[xX])+$|(?<=^|-)\d+:(?=\d)|\.(?:x86_64|noarch|aarch64|i686|ppc64le|s390x)$")]
     private static partial Regex NotStored();
 }

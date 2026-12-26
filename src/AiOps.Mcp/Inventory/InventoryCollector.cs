@@ -46,9 +46,21 @@ public sealed class InventoryCollector(IRemoteExecutor executor)
                 }
                 case "SOFTWARE":
                 {
+                    var paths = new[] { UninstallKey64, UninstallKey32 };
                     var (items, outcome) = await CollectSectionAsync(server, "software",
-                        RemoteCommand.Create(FleetCommands.GetItemProperty, ("Path", new[] { UninstallKey64, UninstallKey32 })),
+                        RemoteCommand.Create(FleetCommands.GetItemProperty, ("Path", paths)),
                         MapSoftware, cancellationToken).ConfigureAwait(false);
+                    // One malformed value under any key ends the call; named values avoid it, as
+                    // for the GPOs. Only as a second try: every name that a key lacks is an error.
+                    if (items is null && outcome is { Unreachable: false, TimedOut: false })
+                    {
+                        (items, outcome) = await CollectSectionAsync(server, "software",
+                            RemoteCommand.Create(FleetCommands.GetItemProperty,
+                                ("Path", paths),
+                                ("Name", new[] { "DisplayName", "DisplayVersion", "Publisher", "InstallDate" })),
+                            MapSoftware, cancellationToken).ConfigureAwait(false);
+                    }
+
                     snapshot = snapshot with { Software = items?.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList() };
                     outcomes.Add(outcome);
                     break;

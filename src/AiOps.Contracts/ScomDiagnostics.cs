@@ -50,7 +50,10 @@ public sealed record ScomOverrideDto
     /// <summary>The overridden field: a property (Enabled, GenerateAlert) or a configuration parameter (Threshold).</summary>
     public required string Field { get; init; }
     public string? Value { get; init; }
-    /// <summary>What the override is scoped to — a class, group or instance.</summary>
+    /// <summary>
+    /// What the override is scoped to: a class or a group. An override for one object reads
+    /// "class (only: object)", so it is not mistaken for one that applies to the whole class.
+    /// </summary>
     public string? Target { get; init; }
     public string? ManagementPack { get; init; }
     public bool Enforced { get; init; }
@@ -110,7 +113,8 @@ public sealed record GetScomMonitoringHealthResult
     /// Operator by design, and agent details, management-server details and the settings
     /// below need the SCOM Administrator role. When this is non-empty the status is
     /// "partial": the affected settings are null (not zero), and agents and management
-    /// servers carry name and health only. Everything else is real.
+    /// servers carry name and health only. A read that failed for another reason is named here
+    /// too; its count is null and its list holds what was read, if anything. Everything else is real.
     /// </summary>
     public IReadOnlyList<string> Unavailable { get; init; } = [];
 
@@ -118,9 +122,12 @@ public sealed record GetScomMonitoringHealthResult
     public string? ManagementGroupVersion { get; init; }
     public bool IsConnected { get; init; }
 
-    public int AgentCount { get; init; }
-    /// <summary>Agents whose watcher is not healthy — i.e. SCOM has stopped hearing from them.</summary>
-    public int GreyAgentCount { get; init; }
+    public int? AgentCount { get; init; }
+    /// <summary>
+    /// Agents SCOM has stopped hearing from: the agent or its health service watcher is
+    /// unavailable. An agent that reports and has a problem is not counted.
+    /// </summary>
+    public int? GreyAgentCount { get; init; }
     public int? PendingAgentCount { get; init; }
     /// <summary>Zero means nobody is being notified of anything, however well monitoring works.</summary>
     public int? NotificationSubscriptionCount { get; init; }

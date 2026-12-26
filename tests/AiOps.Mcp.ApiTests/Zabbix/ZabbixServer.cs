@@ -104,6 +104,7 @@ public sealed class ZabbixServer : IAsyncLifetime
             new("ip50", "apitest-ip50", "api.alarm", "Alarm on 50", 2),
             new("maintained", "apitest-maint", "api.alarm", "Alarm during maintenance", 2),
             new("off", "apitest-off", "api.alarm", "Alarm of a disabled host", 2),
+            new("orphan", "apitest-srv1", "api.orphan", "Depends on a disabled host", 2) { DependsOn = ["off"] },
         ];
     }
 
@@ -147,6 +148,10 @@ public sealed class ZabbixServer : IAsyncLifetime
 
     public Task<GetZabbixProblemDetailResult> DetailAsync(string eventId)
         => ZabbixTools.GetZabbixProblemDetail(Api, Options, NullLoggerFactory.Instance, eventId);
+
+    /// <summary>What Zabbix has stored, which for a disabled trigger the tools do not show. "1" is a problem.</summary>
+    public async Task<string?> StoredValueAsync(string alarm)
+        => Text((await _admin!.CallAsync("trigger.get", new { output = new[] { "value" }, triggerids = _triggerIds[alarm] }))[0], "value");
 
     public Task<GetZabbixHostsResult> HostsAsync(string? name = null, string? group = null, bool onlyUnavailable = false)
         => ZabbixTools.GetZabbixHosts(Api, Options, NullLoggerFactory.Instance, name, group, onlyUnavailable);
@@ -353,7 +358,8 @@ public sealed class ZabbixServer : IAsyncLifetime
 
     private async Task RaiseProblemsAsync()
     {
-        // A trigger does not fire while one it depends on is in problem state, so this one goes first.
+        // A trigger does not fire while one it depends on is in problem state, so this one goes first,
+        // and "orphan" goes before "off".
         await RaiseAsync("dependent");
         await RaiseAsync("up");
         foreach (var alarm in _alarms.Select(a => a.Name).Except(["dependent", "up", "off"]))

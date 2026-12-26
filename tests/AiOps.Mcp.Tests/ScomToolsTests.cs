@@ -290,6 +290,22 @@ public class ScomToolsTests
     }
 
     [Theory]
+    [InlineData(false, ScomTools.MaxSeriesCeiling)]
+    [InlineData(true, ScomTools.MaxSeriesCeilingWithSamples)]
+    public async Task Raw_samples_lower_the_series_cap(bool includeSamples, int cap)
+    {
+        // A series carries up to 200 samples: 200 series of them would be megabytes in one answer.
+        Respond(Ok(Enumerable.Range(0, cap + 1).Select(object (i) => new FakeSeries { Counter = $@"Obj\Counter{i}" }).ToArray()));
+
+        var result = await ScomTools.GetScomPerformance(
+            _executor, Configured, NullLoggerFactory.Instance, "DC01*", max_series: 999, include_samples: includeSamples);
+
+        Assert.Equal(cap + 1, _sent!.Parameters["MaxSeries"]);
+        Assert.Equal(cap, result.Series.Count);
+        Assert.True(result.Truncated);
+    }
+
+    [Theory]
     [InlineData("")]
     [InlineData("   ")]
     public async Task Performance_rejects_blank_object_name(string pattern)
@@ -555,8 +571,8 @@ public class ScomToolsTests
         public string ManagementGroup { get; init; } = "SCOM-MG";
         public string ManagementGroupVersion { get; init; } = "10.25.10132.0";
         public bool IsConnected { get; init; } = true;
-        public int AgentCount { get; init; } = 6;
-        public int GreyAgentCount { get; init; } = 1;
+        public int? AgentCount { get; init; } = 6;
+        public int? GreyAgentCount { get; init; } = 1;
         public int? PendingAgentCount { get; init; } = 0;
         public int? NotificationSubscriptionCount { get; init; } = 0;
         public int? HeartbeatIntervalSeconds { get; init; } = 60;
@@ -570,6 +586,7 @@ public class ScomToolsTests
             ["WEB01.contoso.local|2026-09-17T20:00:00.0000000Z|2026-09-17T22:00:00.0000000Z|PlannedOther|CONTOSO\\dev"];
         public string[] ComputersWithoutAgent { get; init; } = ["SCOM01.contoso.local"];
         public string[] Unavailable { get; init; } = [];
+        public string ReadError { get; init; } = "";
     }
 
     [Fact]
@@ -730,6 +747,34 @@ public class ScomToolsTests
         Assert.Equal("DC01.contoso.local", agent.Name);
         Assert.Equal("Success", agent.HealthState);
         Assert.Null(agent.Version);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_failed_read_is_unknown_and_not_blamed_on_the_scom_role(bool refusedToo)
+    {
+        Respond(Ok(new FakeMonitoringHealth
+        {
+            Unavailable = [.. refusedToo ? new[] { "retention settings" } : [], "agent list", "grey agents", "computers without agent"],
+            ReadError = "The client has been disconnected from the server.",
+            AgentCount = null,
+            GreyAgentCount = null,
+            Agents = [],
+            GreyAgents = [],
+            ComputersWithoutAgent = [],
+        }));
+
+        var result = await ScomTools.GetScomMonitoringHealth(_executor, Configured, NullLoggerFactory.Instance);
+
+        Assert.Equal("partial", result.Status);
+        Assert.Null(result.AgentCount);
+        Assert.Null(result.GreyAgentCount);
+        Assert.Contains("agent list", result.Unavailable);
+        Assert.Contains("agent list, grey agents, computers without agent", result.Error);
+        Assert.Contains("The client has been disconnected from the server.", result.Error);
+        Assert.Equal(refusedToo, result.Error!.Contains("(needs SCOM Administrator): retention settings.", StringComparison.Ordinal));
+        Assert.Equal(refusedToo, result.Error.Contains("SCOM role", StringComparison.Ordinal));
     }
 
     [Fact]

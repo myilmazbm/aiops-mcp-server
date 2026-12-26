@@ -41,6 +41,7 @@ try
         // start/stop handshake (without it the SCM times out with error 1053).
         builder.Host.UseWindowsService(options => options.ServiceName = "AiOpsMcp");
         builder.Services.AddSerilog();
+        AiOps.Mcp.Http.ClientAddress.RequireLists(builder.Configuration);
         AddCoreServices(builder.Services, builder.Configuration);
         builder.Services
             .AddMcpServer()

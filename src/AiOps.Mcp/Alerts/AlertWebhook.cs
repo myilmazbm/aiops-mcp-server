@@ -78,8 +78,9 @@ internal static class AlertWebhook
         try
         {
             // Decoded first on purpose: a channel script on Windows PowerShell 5.1 posts Latin-1, and
-            // an alert with a replacement character in it is better than a lost one.
-            using var document = JsonDocument.Parse(Encoding.UTF8.GetString(body));
+            // an alert with a replacement character in it is better than a lost one. Files it writes
+            // as UTF-8 start with a byte order mark, which the parser does not accept.
+            using var document = JsonDocument.Parse(Encoding.UTF8.GetString(body).TrimStart('\uFEFF'));
             (result, error) = accept(document.RootElement, logger, sender);
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException)

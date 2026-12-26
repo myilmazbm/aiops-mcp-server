@@ -17,7 +17,7 @@ public static class SearchInventoryTool
     public const int MaxSummaryLength = 600;
 
     [McpServerTool(Name = "search_inventory", ReadOnly = true)]
-    [Description("Semantic search across the fleet's inventory snapshots (services, software, ports, GPOs, hotfixes, certificates, tasks). Ask in natural language, e.g. 'servers running SQL Server 2019' or 'machines with certificates expiring soon'. Returns the closest servers with truncated inventory summaries.")]
+    [Description("Semantic search across the fleet's inventory snapshots (services, software, TCP ports, GPOs, hotfixes, certificates, tasks). Ask in natural language, e.g. 'servers running SQL Server 2019' or 'machines with certificates expiring soon'. Returns the closest servers with truncated inventory summaries.")]
     public static async Task<SearchInventoryResult> SearchInventory(
         IEmbeddingClient embeddingClient,
         IVectorIndex vectorIndex,

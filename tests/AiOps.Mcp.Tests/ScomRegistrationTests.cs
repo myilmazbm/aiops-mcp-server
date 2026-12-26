@@ -34,6 +34,26 @@ public sealed class ScomRegistrationTests : IDisposable
     public async Task Registering_again_replaces_the_registration_whatever_its_state(string damage)
         => Assert.Equal("registered", await RunAsync($"Register; {damage}; Register"));
 
+    [Theory]
+    [InlineData("$folders[$transcripts].Owner = 'S-1-5-18'")]
+    // Some servers let an administrator own what he creates. The account that runs the script, and
+    // the one that registered an endpoint here before and therefore owns the module folder too.
+    [InlineData("$folders[$parent].Owner = $folders[$transcripts].Owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value")]
+    [InlineData("$folders[$module] = New-Folder $somebody; $folders[$parent].Owner = $folders[$transcripts].Owner = $somebody")]
+    public async Task Registering_again_takes_over_the_transcript_folder_of_an_administrator(string owner)
+        => Assert.Equal("registered", await RunAsync($"Register; {owner}; Register; if ($folders[$transcripts].Owner -ne $administrators) {{ throw 'the owner is still another account' }}"));
+
+    [Theory]
+    // C:\ProgramData lets every local user create a folder, or a link to one of his own.
+    [InlineData("$folders[$parent].Owner = $somebody")]
+    [InlineData("$folders[$transcripts].Owner = $somebody")]
+    [InlineData("$folders[$parent].Attributes = 'Directory, ReparsePoint'")]
+    [InlineData("$folders[$transcripts].Attributes = 'Directory, ReparsePoint'")]
+    [InlineData("$folders[$transcripts].PSIsContainer = $false")]
+    public async Task A_refused_registration_leaves_the_working_endpoint_alone(string reason)
+        => Assert.Equal("registered", await RunAsync(
+            $"Register; {reason}; $global:changed = $false; try {{ Register; throw 'registered' }} catch {{ if (\"$_\" -notlike '*the endpoint was not changed*') {{ throw }} }}; if ($global:changed) {{ throw 'the endpoint was changed' }}"));
+
     /// <summary>Runs the steps, then reports whether the registered file grants the role to the principal alone.</summary>
     private async Task<string> RunAsync(string steps, string principal = Principal)
     {
@@ -45,7 +65,9 @@ public sealed class ScomRegistrationTests : IDisposable
             $principal   = '{{CodeGeneration.EscapeSingleQuotedStringContent(principal)}}'
             $registered  = "$sandbox\SessionConfig\AIOpsScomReader.pssc"
             $env:ProgramFiles = "$sandbox\Program Files"
-            $transcripts = 'C:\ProgramData\AIOps\Transcripts'
+            $module      = "$env:ProgramFiles\WindowsPowerShell\Modules\AIOpsJea"
+            $parent      = 'C:\ProgramData\AIOps'
+            $transcripts = "$parent\Transcripts"
             # The administrator copies the folder to the server, under any name.
             $stage       = "$sandbox\scom[1]"
             $null = New-Item -ItemType Directory "$sandbox\SessionConfig", $stage
@@ -64,13 +86,14 @@ public sealed class ScomRegistrationTests : IDisposable
                     Unregister-PSSessionConfiguration -Name $Name -Force
                 }
                 Copy-Item -LiteralPath $Path $registered
-                $global:endpoint = $true
+                $global:endpoint = $global:changed = $true
             }
             function Unregister-PSSessionConfiguration {
                 param($Name, [switch]$Force)
                 if (-not $global:endpoint) { throw "$Name is not registered" }
                 Remove-Item $registered -ErrorAction Ignore
                 $global:endpoint = $false
+                $global:changed = $true
             }
             function Get-PSSessionConfiguration {
                 [CmdletBinding()] param($Name)
@@ -81,18 +104,32 @@ public sealed class ScomRegistrationTests : IDisposable
                 [pscustomobject]@{ Name = $Name }
             }
 
-            # The transcript folder has a fixed path outside the sandbox: pretend it is there. The
-            # endpoint is looked up on the WSMan: drive.
+            # The transcript folder and its parent have fixed paths outside the sandbox: pretend they are
+            # there. The endpoint is looked up on the WSMan: drive.
+            function New-Folder($owner) {
+                [pscustomobject]@{ PSIsContainer = $true; Attributes = [System.IO.FileAttributes]::Directory; Owner = $owner } |
+                    Add-Member -PassThru -MemberType ScriptMethod -Name GetAccessControl -Value {
+                        $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+                        $acl.SetOwner([System.Security.Principal.SecurityIdentifier]$this.Owner)
+                        $acl
+                    } |
+                    Add-Member -PassThru -MemberType ScriptMethod -Name SetAccessControl -Value {
+                        param($acl)
+                        $this.Owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+                    }
+            }
+            $administrators = 'S-1-5-32-544'
+            $somebody       = 'S-1-5-21-1-2-3-1001'
+            $folders        = @{ $parent = New-Folder $administrators; $transcripts = New-Folder $administrators }
             function Test-Path {
                 param([Parameter(Position = 0)] $Path, $LiteralPath)
-                if ($Path -eq $transcripts) { $true }
+                if ($folders.ContainsKey("$Path$LiteralPath")) { $true }
                 elseif ($LiteralPath -eq 'WSMan:\localhost\Plugin\AIOpsScomReader') { [bool]$global:endpoint }
                 else { Microsoft.PowerShell.Management\Test-Path @PSBoundParameters }
             }
             function Get-Item {
                 param([Parameter(Position = 0)] $Path, $LiteralPath, [switch]$Force)
-                if ($LiteralPath -ne $transcripts) { return Microsoft.PowerShell.Management\Get-Item @PSBoundParameters }
-                [pscustomobject]@{} | Add-Member -MemberType ScriptMethod -Name SetAccessControl -Value { param($acl) } -PassThru
+                if ($folders.ContainsKey("$LiteralPath")) { $folders["$LiteralPath"] } else { Microsoft.PowerShell.Management\Get-Item @PSBoundParameters }
             }
             # An access rule needs an account that exists; the principals here do not.
             function New-Object {
