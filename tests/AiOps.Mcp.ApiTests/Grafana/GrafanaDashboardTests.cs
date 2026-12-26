@@ -87,7 +87,7 @@ public class GrafanaDashboardTests(GrafanaServer server)
         Check.That(Check.One(result.Variables, v => v.Name == "instance", result) is { Multi: true, IncludeAll: true }, result);
         Check.List(["prometheus"], Check.One(result.Variables, v => v.Name == "source", result).Options, result);
 
-        Check.List(["1", "2", "3", "4", "5", "6", "8", "9", "10", "11", "12"], result.Panels.Select(p => p.Id.ToString()), result);
+        Check.List(["1", "2", "3", "4", "5", "6", "8", "9", "10", "11", "12", "13"], result.Panels.Select(p => p.Id.ToString()), result);
         var pulse = Check.One(result.Panels, p => p.Id == 1, result);
         Check.That(pulse is { Title: "Pulse", Type: "timeseries", Row: null, DatasourceType: "grafana-testdata-datasource" }, result);
         var up = Check.One(result.Panels, p => p.Id == 8, result);

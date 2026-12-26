@@ -191,11 +191,16 @@ public static class ZabbixMetricsTool
     /// <summary>Reads values into the series. After a failure it reads nothing more: each further call could cost a full timeout.</summary>
     private sealed class Reader(ZabbixApi api, CancellationToken cancellationToken)
     {
+        private readonly List<string> _problems = [];
         private bool _failed;
 
-        public string? Problem { get; private set; }
+        public string? Problem => _problems.Count == 0 ? null : string.Join(" ", _problems);
 
-        public void Report(string problem) => Problem ??= problem;
+        public void Report(string problem)
+        {
+            if (!_problems.Contains(problem))
+                _problems.Add(problem);
+        }
 
         /// <summary>Returns the series whose rows were cut off at the limit; the newest rows are the ones kept.</summary>
         public async Task<List<Series>> HistoryAsync(List<Series> series, long from, long till)
@@ -266,7 +271,7 @@ public static class ZabbixMetricsTool
             if (!response.Ok)
             {
                 _failed = true;
-                Report($"Statistics are incomplete: {response.Error}");
+                Report($"Statistics are incomplete: {response.Error?.TrimEnd('.')}.");
             }
 
             return response.Rows.ToList();

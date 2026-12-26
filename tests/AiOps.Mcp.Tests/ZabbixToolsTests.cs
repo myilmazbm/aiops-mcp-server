@@ -377,6 +377,22 @@ public class ZabbixToolsTests
         Assert.DoesNotContain("Placeholder1", JsonSerializer.Serialize(result));
     }
 
+    [Fact]
+    public async Task A_disabled_trigger_is_no_dependency()
+    {
+        var zabbix = DetailFake("7.0.5");
+        zabbix.On("trigger.get", p => p.TryGetProperty("monitored", out _) ? "[]"
+            : p.TryGetProperty("expandExpression", out _) ? """[{"triggerid":"15112","expression":"1","dependencies":[{"triggerid":"900"}]}]"""
+            : """[{"triggerid":"900","description":"old switch is down","priority":"5","value":"1"}]""");
+
+        var result = await GetDetail(zabbix);
+
+        Assert.Equal("ok", result.Status);
+        Assert.Empty(result.Problem!.DependsOn);
+        // The problem itself is still explained when its own host was disabled since.
+        Assert.Equal("1", result.Problem.Expression);
+    }
+
     /// <summary>Zabbix 8.0 records what a maintenance window did in the same list. An entry without an action would tell nothing.</summary>
     [Theory]
     [InlineData(512, "suppressed by maintenance")]

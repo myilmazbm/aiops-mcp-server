@@ -386,6 +386,18 @@ stub lsblk </dev/null
 ask "v1 inventory sections=$(b64 disks)"
 has 'disks: the kernel name is requested, the parent refers to it' "$calls" '<NAME,KNAME,PKNAME,'
 
+package=$'bash\t5.1-1\tx86_64\tVendor\t\tinstall ok installed'
+for tool in rpm dpkg-query; do stub "$tool" <<<"sleep 6; echo '$package'"; done
+ask "v1 inventory sections=$(b64 software)"
+equal 'software: a slow package tool' "$answer" "aiops-reader 1
+#software
+ $package
+."
+for tool in rpm dpkg-query; do stub "$tool" <<<"echo '$package'; exec sleep 30"; done
+ask "v1 inventory sections=$(b64 software)" "$work/short"
+has 'software: what a package tool printed before its time was up' "$answer" $'install ok installed\n!'
+has_not 'software: only the package tool is out of time' "$answer" 'sort did not finish'
+
 mkdir -p "$work/root/etc" "$work/root/run/systemd/resolve"
 printf 'nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch contoso.local\n' >"$work/root/etc/resolv.conf"
 printf '# comment\nnameserver 192.0.2.53\nsearch contoso.local\n' >"$work/root/run/systemd/resolve/resolv.conf"
@@ -395,6 +407,12 @@ has 'dns: the servers behind systemd-resolved' "$answer" $'#network.dns\n namese
 printf 'nameserver 192.0.2.54\n' >"$work/root/etc/resolv.conf"
 ask "v1 inventory sections=$(b64 network)" "$work/resolved"
 has 'dns: without systemd-resolved' "$answer" $'#network.dns\n nameserver 192.0.2.54\n.'
+printf '# comment\noptions timeout:1\n' >"$work/root/etc/resolv.conf"
+ask "v1 inventory sections=$(b64 network)" "$work/resolved"
+has 'dns: a server without DNS is no problem' "$answer" $'#network.dns\n.'
+rm "$work/root/etc/resolv.conf"
+ask "v1 inventory sections=$(b64 network)" "$work/resolved"
+has 'dns: an unreadable file is one' "$answer" $'#network.dns\n!grep: '
 
 mkdir -p "$work/root/etc/kernel/postinst.d"
 printf 'run-parts\n' >"$work/root/etc/kernel/postinst.d/initramfs-tools"

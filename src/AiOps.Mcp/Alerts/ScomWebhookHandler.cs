@@ -22,6 +22,8 @@ public static class ScomWebhookHandler
 
             queue.Enqueue(alert);
             AlertWebhook.LogAccepted(logger, "SCOM", alert, sender);
+            if (alert.TimeRaised is null && ScomAlertNormalizer.HasTime(payload))
+                logger.LogWarning("SCOM alert {AlertId}: its time could not be read and is not forwarded; see deploy/README.md section 12", alert.AlertId);
             return (Results.Accepted(value: new { alertId = alert.AlertId }), null);
         });
 }

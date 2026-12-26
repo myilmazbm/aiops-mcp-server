@@ -209,6 +209,18 @@ public class ZabbixProblemTests(ZabbixServer server)
     }
 
     [SkippableFact]
+    public async Task Detail_leaves_out_a_dependency_on_a_disabled_host()
+    {
+        server.Require(Preparation.Problems);
+
+        var result = await server.DetailAsync(server.EventId("orphan"));
+
+        Check.Equal("ok", result.Status, result);
+        Check.List([], result.Problem!.DependsOn.Select(d => d.Name), result);
+        Check.Equal("1", await server.StoredValueAsync("off"), result);
+    }
+
+    [SkippableFact]
     public async Task Detail_still_knows_a_problem_that_ended()
     {
         server.Require(Preparation.Problems);

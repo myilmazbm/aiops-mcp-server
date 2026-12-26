@@ -95,4 +95,15 @@ public class LdapQueryBuilderTests
         Assert.Contains("(!(userAccountControl:1.2.840.113556.1.4.803:=8192))", filter);
         Assert.Contains("(!(userAccountControl:1.2.840.113556.1.4.803:=67108864))", filter);
     }
+
+    [Theory]
+    [InlineData("SQL*")]
+    [InlineData("OU=Databases,DC=contoso,DC=local")]
+    public void Disabled_accounts_are_excluded(string input)
+    {
+        // A server taken out of service whose account was kept would look like an outage.
+        var (_, filter) = LdapQueryBuilder.Build(input);
+
+        Assert.Contains("(!(userAccountControl:1.2.840.113556.1.4.803:=2))", filter);
+    }
 }

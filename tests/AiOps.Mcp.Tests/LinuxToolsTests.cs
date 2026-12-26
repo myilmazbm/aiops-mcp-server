@@ -104,6 +104,17 @@ public class LinuxToolsTests
         Assert.Contains("Debian", description, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void The_logs_description_says_that_an_empty_answer_can_mean_a_lost_journal()
+    {
+        // The role cannot tell a quiet server from one whose journal starts later.
+        var description = typeof(LinuxTools).GetMethod(nameof(LinuxTools.GetLinuxLogs))!
+            .GetCustomAttributes(typeof(System.ComponentModel.DescriptionAttribute), false).Cast<System.ComponentModel.DescriptionAttribute>().Single().Description;
+
+        Assert.Contains("older than the server's journal", description, StringComparison.Ordinal);
+        Assert.Contains("does not prove", description, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("emerg", "0")]
     [InlineData("WARNING", "4")]

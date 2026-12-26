@@ -11,7 +11,7 @@ namespace AiOps.Mcp.Tools.GetInventory;
 public static class GetInventoryTool
 {
     [McpServerTool(Name = "get_inventory", ReadOnly = true)]
-    [Description("Reads live inventory sections from one server: services, software (registry Uninstall keys), listening ports, applied GPOs, hotfixes, machine certificates, scheduled tasks. Each section is capped at 500 rows.")]
+    [Description("Reads live inventory sections from one server: services, software (registry Uninstall keys), listening TCP ports, applied GPOs, hotfixes, machine certificates, scheduled tasks. Each section is capped at 500 rows.")]
     public static async Task<GetInventoryResult> GetInventory(
         InventoryCollector collector,
         ILoggerFactory loggerFactory,
@@ -39,9 +39,10 @@ public static class GetInventoryTool
         var result = await collector.CollectAsync(server, normalized, cancellationToken).ConfigureAwait(false);
 
         var failed = result.Outcomes.Where(o => o.Error is not null).ToList();
+        var problems = result.Outcomes.Where(o => (o.Error ?? o.Gap) is not null).ToDictionary(o => o.Section, o => (o.Error ?? o.Gap)!);
         var status =
             result.Outcomes.Any(o => o.Unreachable) ? "unreachable" :
-            failed.Count == 0 ? "ok" :
+            problems.Count == 0 ? "ok" :
             failed.Count < result.Outcomes.Count ? "partial" :
             failed.Exists(o => o.TimedOut) ? "unreachable" : "error";
 
@@ -55,7 +56,7 @@ public static class GetInventoryTool
         {
             Server = server,
             Status = status,
-            SectionErrors = failed.Count > 0 ? failed.ToDictionary(o => o.Section, o => o.Error!) : null,
+            SectionErrors = problems.Count > 0 ? problems : null,
             TruncatedSections = truncated.Count > 0 ? truncated : null,
             Snapshot = result.Snapshot,
         };

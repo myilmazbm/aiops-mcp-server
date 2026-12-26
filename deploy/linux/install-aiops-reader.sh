@@ -101,6 +101,21 @@ fi
 [[ -f $config ]] || die "$config does not exist"
 sshd -t || die "the present sshd configuration is already invalid; nothing was changed"
 
+# To sshd a network with bits set after its prefix is an error. It would refuse every key with
+# such a from=, and say so only in its log. Settings of other blocks cannot hide this one, because
+# AcceptEnv adds up.
+if [[ -n $from ]]; then
+  probe=$(mktemp "$beside.aiops-reader.XXXXXX") || die 'mktemp failed'
+  trap 'rm -f "$probe"' EXIT
+  for address in ${from//,/ }; do
+    { cat "$config" && printf '\nMatch Address %s\n    AcceptEnv AIOPS_PROBE\n' "$address"; } >"$probe" || die "cannot write $probe"
+    effective=$(sshd -T -C "user=root,host=x,addr=${address%%/*},laddr=127.0.0.1,lport=22" -f "$probe")
+    [[ $effective == *AIOPS_PROBE* ]] ||
+      die "--from: $address is no valid address or network for sshd. All bits after the prefix must be zero, as in 192.0.2.0/24" 2
+  done
+  rm -f "$probe"
+fi
+
 begins=$(grep -cxF -- "$begin" "$config")
 [[ $begins == $(grep -cxF -- "$end" "$config") && $begins -le 1 ]] ||
   die "the aiops-reader block in $config is damaged; remove it by hand"

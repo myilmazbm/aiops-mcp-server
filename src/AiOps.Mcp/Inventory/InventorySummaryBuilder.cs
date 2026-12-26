@@ -18,19 +18,7 @@ public static class InventorySummaryBuilder
         var sb = new StringBuilder();
         sb.Append("server: ").AppendLine(snapshot.Server);
 
-        if (snapshot.Services is { } services)
-        {
-            var running = services.Where(s => string.Equals(s.Status, "Running", StringComparison.OrdinalIgnoreCase)).ToList();
-            sb.Append("services: ").Append(running.Count).Append(" running of ").Append(services.Count).AppendLine(" total");
-            AppendList(sb, "running services", running.Select(s => s.DisplayName ?? s.Name).Order(StringComparer.OrdinalIgnoreCase), 120);
-        }
-
-        if (snapshot.Software is { } software)
-        {
-            sb.Append("installed software: ").Append(software.Count).AppendLine(" entries");
-            AppendList(sb, "software", software.Select(s => s.Version is null ? s.Name : $"{s.Name} {s.Version}"), 200);
-        }
-
+        // The long lists come last: the cut at the end must not take a short one completely.
         if (snapshot.Ports is { } ports)
             // Sorted here too (not just in the collector): the builder's contract is that an
             // unchanged server yields an identical summary regardless of input order.
@@ -57,6 +45,19 @@ public static class InventorySummaryBuilder
             AppendList(sb, "certificates", certs.Select(c =>
                     c.NotAfter is null ? c.Subject ?? c.Thumbprint : $"{c.Subject ?? c.Thumbprint} (expires {c.NotAfter:yyyy-MM-dd})")
                 .Order(StringComparer.OrdinalIgnoreCase), 50);
+
+        if (snapshot.Services is { } services)
+        {
+            var running = services.Where(s => string.Equals(s.Status, "Running", StringComparison.OrdinalIgnoreCase)).ToList();
+            sb.Append("services: ").Append(running.Count).Append(" running of ").Append(services.Count).AppendLine(" total");
+            AppendList(sb, "running services", running.Select(s => s.DisplayName ?? s.Name).Order(StringComparer.OrdinalIgnoreCase), 120);
+        }
+
+        if (snapshot.Software is { } software)
+        {
+            sb.Append("installed software: ").Append(software.Count).AppendLine(" entries");
+            AppendList(sb, "software", software.Select(s => s.Version is null ? s.Name : $"{s.Name} {s.Version}"), 200);
+        }
 
         if (snapshot.Tasks is { } tasks)
             AppendList(sb, "scheduled tasks", tasks.Select(t => t.Name).Order(StringComparer.OrdinalIgnoreCase), 100);

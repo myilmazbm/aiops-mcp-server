@@ -67,6 +67,7 @@ check 'the journal has no problem' test -z "$(problems)"
 # "kernel-panic-probe", twice: the second search must not find the audit entry of the first.
 ask 'v1 logs since=MQ until=OTk5OTk5OTk5OQ max=OQ text=a2VybmVsLXBhbmljLXByb2Jl' >/dev/null
 sleep 1
+check 'requests are audited' test "$(journalctl -t aiops-reader --no-pager -o cat | grep -c 'client=127.0.0.1 logs .*kernel-panic-probe')" -gt 0
 answer=$(ask 'v1 logs since=MQ until=OTk5OTk5OTk5OQ max=OQ text=a2VybmVsLXBhbmljLXByb2Jl')
 check 'a search does not find itself' test "$(grep -c '^ {' <<<"$answer")" = 0
 
@@ -105,7 +106,11 @@ check 'no sftp' test "$code" = 64
 answer=$(sftp "${client[@]:1}" -b - aiops-reader@127.0.0.1 2>&1 <<<"get /etc/os-release $work/copied"); code=$?
 check 'the sftp client fails' test "$code" = 255
 check 'and gets no file' test ! -e "$work/copied"
-check 'requests are audited' test -n "$(journalctl -t aiops-reader --no-pager -n 1 -o cat)"
+bash "$here/install-aiops-reader.sh" --public-key-file "$work/key.pub" --from 127.0.0.1/8 >/dev/null 2>&1
+check 'a network with bits set after its prefix is refused' test "$?" = 2
+check 'install for a network' bash "$here/install-aiops-reader.sh" --public-key-file "$work/key.pub" --from 127.0.0.0/8
+answer=$(ask "v1 inventory sections=b3M")
+check 'the key is accepted from this network' test "${answer%%$'\n'*}" = 'aiops-reader 1'
 bash "$here/install-aiops-reader.sh" --public-key-file "$work/key.pub" --from 192.0.2.10 >/dev/null
 check 'the key is bound to its address' test "$(ask 'v1 metrics' | grep -c 'Permission denied')" = 1
 

@@ -222,6 +222,43 @@ public class InventoryCollectorTests
     }
 
     [Fact]
+    public async Task One_malformed_registry_value_does_not_cost_the_software_list()
+    {
+        // A REG_DWORD of the wrong length ends a call that reads all values. With names it is not
+        // read, but every value that a key does not have is an error next to the rows.
+        Route(c => c.Parameters.ContainsKey("Name")
+            ? new ServerCallResult
+            {
+                Server = "srv1",
+                Status = ServerCallStatus.Error,
+                Error = "Property Publisher does not exist",
+                Output = [PSObject.AsPSObject(new { DisplayName = "App", DisplayVersion = "1.0" })],
+            }
+            : new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Error, Error = "Specified cast is not valid." });
+
+        var result = await Collector.CollectAsync("srv1", ["software"], CancellationToken.None);
+
+        Assert.Equal(("App", "1.0"), Assert.Single(result.Snapshot.Software!.Select(s => (s.Name, s.Version))));
+        Assert.Null(result.Outcomes.Single().Error);
+        Assert.Equal(2, _sentCommands.Count);
+        Assert.Equal(_sentCommands[0].Parameters["Path"], _sentCommands[1].Parameters["Path"]);
+        Assert.Equal(["DisplayName", "DisplayVersion", "Publisher", "InstallDate"], Assert.IsType<string[]>(_sentCommands[1].Parameters["Name"]));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Software_is_not_asked_for_again_when_the_server_does_not_answer(bool timedOut)
+    {
+        Route(_ => new ServerCallResult { Server = "srv1", Status = ServerCallStatus.Unreachable, TimedOut = timedOut, Error = "No response" });
+
+        var result = await Collector.CollectAsync("srv1", ["software"], CancellationToken.None);
+
+        Assert.Single(_sentCommands);
+        Assert.Equal((timedOut, !timedOut), (result.Outcomes.Single().TimedOut, result.Outcomes.Single().Unreachable));
+    }
+
+    [Fact]
     public async Task Failed_section_does_not_stop_the_next_one()
     {
         Route(c => c.CommandName == FleetCommands.GetService

@@ -16,6 +16,7 @@ public class GrafanaPanelDataTests(GrafanaServer server)
     private const int Broken = 10;
     private const int Notes = 11;
     private const int Shared = 12;
+    private const int MinimumStep = 13;
 
     [SkippableFact]
     public async Task A_panel_returns_statistics_per_series()
@@ -135,6 +136,19 @@ public class GrafanaPanelDataTests(GrafanaServer server)
         Check.Equal("prometheus", series.Labels.GetValueOrDefault("job"), result);
         Check.Equal("localhost:9090", series.Labels.GetValueOrDefault("instance"), result);
         Check.That(result.StepSeconds >= 15, result); // the scrape interval of the source
+    }
+
+    /// <summary>The query has a longer minimum step than its source, and the value it returns is the bucket it used.</summary>
+    [SkippableFact]
+    public async Task The_step_is_the_one_the_source_applied()
+    {
+        server.Require(Preparation.Prometheus);
+
+        var result = await server.PanelAsync(MinimumStep);
+
+        Check.Equal("ok", result.Status, result);
+        Check.Near(60_000, Check.One(result.Series, _ => true, result).Last, result);
+        Check.Near(60, result.StepSeconds, result);
     }
 
     [SkippableFact]

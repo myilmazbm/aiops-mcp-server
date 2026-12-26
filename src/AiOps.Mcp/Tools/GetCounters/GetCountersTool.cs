@@ -1,7 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO.Enumeration;
 using System.Management.Automation;
-using System.Text.RegularExpressions;
 using AiOps.Contracts;
 using AiOps.Mcp.Remoting;
 using Microsoft.Extensions.Options;
@@ -178,11 +178,13 @@ public static class GetCountersTool
             .Where(l => !counters.Any(c => matcher.Matches(l.Requested, c.LocalizedPath ?? c.Path)))
             .Select(l => l.Requested)
             .ToList();
-        var status = call.Status == ServerCallStatus.Ok && missing.Count == 0 ? "ok" : "partial";
+        var status = counters.Count == 0 ? "error"
+            : call.Status == ServerCallStatus.Ok && missing.Count == 0 ? "ok" : "partial";
 
+        var noData = missing.Count > 0 ? $"No data for: {string.Join(", ", missing)}" : null;
         var error = call.Status != ServerCallStatus.Ok
-            ? WithTableProblem(call.Error, tableProblem)
-            : missing.Count > 0 ? $"No data for: {string.Join(", ", missing)}" : null;
+            ? WithTableProblem(noData is null ? call.Error : $"{call.Error} ({noData})", tableProblem)
+            : noData;
 
         // Mandatory output cap. Get-Counter emits a flat sample stream (one object per path per
         // tick), so a server-side Select-Object -First would cut a series in half rather than
@@ -226,6 +228,11 @@ public static class GetCountersTool
             if (path is null)
                 continue;
 
+            // The process has ended, for example: Get-Counter reports an error and still returns
+            // the sample, with the value 0. PDH knows two good states, 0 (valid) and 1 (new data).
+            if (PsValue.Get<uint>(sample, "Status") > 1)
+                continue;
+
             // default(DateTime) + a positive local offset underflows DateTimeOffset (same
             // guard as get_events); a missing timestamp must not kill the whole call.
             var raw = PsValue.Get<DateTime>(sample, "Timestamp");
@@ -267,28 +274,28 @@ public static class GetCountersTool
 
     /// <summary>
     /// Maps returned sample paths (\\machine\object(inst)\counter) back to requested English
-    /// paths via the localized patterns they were queried with. Regexes are compiled once per
-    /// call, not per (series × request) comparison.
+    /// paths via the localized patterns they were queried with. The paths come from the target, and
+    /// no timeout covers the matching, so its time must stay linear: a backtracking regex takes
+    /// hours for a made-up path, and a NonBacktracking one is too slow to build for every server.
     /// </summary>
     private sealed class PathMatcher
     {
-        private readonly List<(string Requested, Regex Pattern, bool IsWildcard)> _patterns;
+        private readonly List<(string Requested, string Pattern, bool IsWildcard)> _patterns;
 
         public PathMatcher(List<(string Requested, string Actual)> localized)
         {
             _patterns = localized.Select(l =>
             {
                 var normalized = NormalizePath(l.Actual);
-                var pattern = "^" + Regex.Escape(normalized).Replace(@"\*", ".*").Replace(@"\?", ".") + "$";
                 var isWildcard = normalized.Contains('*') || normalized.Contains('?');
-                return (l.Requested, new Regex(pattern, RegexOptions.CultureInvariant), isWildcard);
+                return (l.Requested, normalized.Replace(@"\", @"\\"), isWildcard);
             }).ToList();
         }
 
         public bool Matches(string requested, string returnedPath)
         {
             var normalized = NormalizePath(returnedPath);
-            return _patterns.Any(p => p.Requested == requested && p.Pattern.IsMatch(normalized));
+            return _patterns.Any(p => p.Requested == requested && IsMatch(p.Pattern, normalized));
         }
 
         /// <summary>Most specific match wins: an exact (non-wildcard) request over a wildcard one.</summary>
@@ -298,7 +305,7 @@ public static class GetCountersTool
             string? wildcardHit = null;
             foreach (var (requested, pattern, isWildcard) in _patterns)
             {
-                if (!pattern.IsMatch(normalized))
+                if (!IsMatch(pattern, normalized))
                     continue;
                 if (!isWildcard)
                     return requested;
@@ -307,6 +314,10 @@ public static class GetCountersTool
 
             return wildcardHit;
         }
+
+        /// <summary>Knows * and ?, and takes a backslash as the escape character.</summary>
+        private static bool IsMatch(string pattern, string path)
+            => FileSystemName.MatchesSimpleExpression(pattern, path, ignoreCase: false);
     }
 
     private static string NormalizePath(string path)

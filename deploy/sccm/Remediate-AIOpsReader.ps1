@@ -62,7 +62,7 @@ function Set-AIOpsLockedDirectory {
         }
         $owner = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner).GetOwner([System.Security.Principal.SecurityIdentifier])
         if ($trustedOwners -notcontains $owner.Value) {
-            throw "$Path already exists and is owned by $($owner.Value), not by SYSTEM or Administrators; refusing to run a script from it as SYSTEM. Inspect the directory, remove it (or run: icacls `"$Path`" /setowner *S-1-5-32-544) and let the baseline re-evaluate."
+            throw "$Path already exists and is owned by $($owner.Value), not by SYSTEM or Administrators; refusing to run a script from it as SYSTEM. Inspect the directory, remove it with everything in it and let the baseline re-evaluate."
         }
     } else {
         New-Item -ItemType Directory -Path $Path -Force | Out-Null

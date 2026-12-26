@@ -256,6 +256,8 @@ public static class ZabbixTools
                 ["triggerids"] = upstreamIds.Take(MaxDetailRows).ToArray(),
                 ["expandDescription"] = true,
                 ["selectHosts"] = new[] { "name" },
+                // A disabled trigger keeps the value it had, but Zabbix ignores it as a dependency.
+                ["monitored"] = true,
             }).ConfigureAwait(false);
 
             var recoveryId = row.Id("r_eventid");

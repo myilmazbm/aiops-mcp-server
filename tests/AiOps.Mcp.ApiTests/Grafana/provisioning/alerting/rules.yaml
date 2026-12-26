@@ -1,4 +1,4 @@
-# One rule for every state an alert can have. A dollar sign in this file would start an
+# One rule for every state an alert can have, and a paused one. A dollar sign in this file would start an
 # environment variable, so expressions name their input without one.
 apiVersion: 1
 groups:
@@ -308,3 +308,29 @@ groups:
                 - evaluator:
                     type: gt
                     params: [90]
+      - uid: apitest-paused
+        title: Api paused
+        isPaused: true
+        condition: B
+        for: 0s
+        noDataState: NoData
+        execErrState: Error
+        labels:
+          team: apitest
+        data:
+          - refId: A
+            datasourceUid: testdata
+            relativeTimeRange:
+              from: 600
+              to: 0
+            model:
+              refId: A
+              scenarioId: csv_metric_values
+              stringInput: "95,95"
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last

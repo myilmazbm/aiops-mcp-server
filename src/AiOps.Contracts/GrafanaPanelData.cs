@@ -17,7 +17,10 @@ public sealed record GetGrafanaPanelDataResult
     public DateTimeOffset WindowStart { get; init; }
     public DateTimeOffset WindowEnd { get; init; }
 
-    /// <summary>Seconds between two points ($__interval); a count per bucket in the results covers this much time.</summary>
+    /// <summary>
+    /// Seconds between two points ($__interval); a count per bucket in the results covers this much time.
+    /// Null when nothing was queried or the queries differ; Notes then has the step of each.
+    /// </summary>
     public double? StepSeconds { get; init; }
 
     /// <summary>Dashboard variables the panel uses, with the value used in this call.</summary>

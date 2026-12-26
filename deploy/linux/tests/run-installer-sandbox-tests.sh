@@ -36,15 +36,20 @@ arguments=()
 while (( $# )); do case $1 in -o|-g) shift ;; *) arguments+=("$1") ;; esac; shift; done
 exec /usr/bin/install "${arguments[@]}"
 STUB
-# Enough of sshd: unknown keywords, and the first matching block wins.
+# Enough of sshd: unknown keywords, the first matching block wins, and a network with bits set after
+# its prefix (here: one that does not end in .0) covers nothing.
 stub sshd <<STUB
 unknown=\$(cat "$work/unknown")
-cat "$root"/etc/ssh/sshd_config.d/*.conf "$config" "$vendor" 2>/dev/null >"$work/all"
+cat "$root"/etc/ssh/sshd_config.d/*.conf "\${5-$config}" "$vendor" 2>/dev/null >"$work/all"
 [[ -n \$unknown ]] && { [[ \$* == *"\$unknown"* ]] || grep -q "\$unknown" "$work/all"; } && exit 255
 [[ \$1 == -T ]] || exit 0
 address=\${3#*,addr=}
 awk -v address="\${address%%,*}" '
-  \$1 == "Match" { active = \$2 == "all" || \$2 == "User" && \$3 == "aiops-reader" || \$2 == "Address" && \$3 == address; next }
+  function covers(value,   network) {
+    network = value; sub("/.*", "", network)
+    return network == address && (value == network || network ~ /[.]0\$/)
+  }
+  \$1 == "Match" { active = \$2 == "all" || \$2 == "User" && \$3 == "aiops-reader" || \$2 == "Address" && covers(\$3); next }
   active && !(\$1 in seen) { seen[\$1] = 1; \$1 = tolower(\$1); print }' "$work/all"
 STUB
 
@@ -152,6 +157,20 @@ fresh 'Match LocalPort 2222' '    ForceCommand none'
 install_role "${key[@]}" --from 10.9.9.9
 check 'port-dependent block: installs' test "$code" = 0
 check 'port-dependent block: says that it was not checked' test "${output/WARNING: sshd has Match blocks/}" != "$output"
+
+# sshd refuses every key whose from= holds such a value, and says so only in its log.
+fresh
+for from in 10.1.2.3/24 10.9.9.9,10.1.2.3/24; do
+  install_role "${key[@]}" --from "$from"
+  check "--from $from: refused" test "$code" = 2
+  check "--from $from: names the value" test "${output/10.1.2.3\/24/}" != "$output"
+  check "--from $from: nothing changed" cmp -s "$work/before" "$config"
+  check "--from $from: nothing is left over" no_leftovers
+done
+install_role "${key[@]}" --from 10.9.9.9,10.1.2.0/24
+check '--from with a network: installs' test "$code" = 0
+check '--from with a network: the key is bound to it' contains 'from="10.9.9.9,10.1.2.0/24"' "$root/etc/ssh/aiops-reader.authorized_keys"
+check '--from with a network: nothing is left over' no_leftovers
 
 # From OpenSSH 8.2 on the block is a file of its own, which comes first and therefore wins.
 dropin=$root/etc/ssh/sshd_config.d/00-aiops-reader.conf
