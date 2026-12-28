@@ -21,19 +21,20 @@ public class FleetCommandsTests
         return (Hashtable)result.Single().BaseObject;
     }
 
-    private static IEnumerable<string> RoleCmdletNames(Hashtable psrc)
+    private static IEnumerable<string> RoleCommandNames(Hashtable psrc)
         => ((IEnumerable)psrc["VisibleCmdlets"]!).Cast<object>()
+            .Concat(((IEnumerable)psrc["FunctionDefinitions"]!).Cast<object>())
             .Select(entry => entry switch
             {
                 string s => s,
                 Hashtable h => (string)h["Name"]!,
-                _ => throw new InvalidOperationException($"Unexpected VisibleCmdlets entry: {entry}"),
+                _ => throw new InvalidOperationException($"Unexpected role entry: {entry}"),
             });
 
     [Fact]
     public void Every_command_the_server_sends_exists_in_the_fleet_role()
     {
-        var inRole = RoleCmdletNames(LoadFleetRole()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var inRole = RoleCommandNames(LoadFleetRole()).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         Assert.All(FleetCommands.All, name => Assert.Contains(name, inRole));
     }
@@ -42,7 +43,7 @@ public class FleetCommandsTests
     public void The_role_exposes_nothing_the_server_does_not_use()
     {
         // Not a style rule: an entry nobody sends is unreviewed attack surface on 500 servers.
-        var inRole = RoleCmdletNames(LoadFleetRole()).ToList();
+        var inRole = RoleCommandNames(LoadFleetRole()).ToList();
         var used = FleetCommands.All.ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         Assert.All(inRole, name => Assert.Contains(name, used));
