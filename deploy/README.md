@@ -279,7 +279,7 @@ with a virtual account (§7). `-EnsureWinRm` exists for hosts without managed Wi
 used by either rollout option.
 
 **Do not edit `AIOpsReader.psrc` per environment** — only the principal differs, and it is a
-parameter. Any change to the role's cmdlet or parameter lists is a security decision.
+parameter. Any change to the role's cmdlets, their parameters or its function is a security decision.
 
 **The baseline compares content, not just existence.** `Detect-AIOpsReader.ps1` embeds the
 SHA256 of the three files in `deploy/jea` and reports NonCompliant when a server has another

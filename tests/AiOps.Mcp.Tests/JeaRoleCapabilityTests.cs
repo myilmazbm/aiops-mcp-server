@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Globalization;
 using System.Management.Automation;
+using System.Management.Automation.Language;
 using System.Text.Json;
 using AiOps.Mcp.Inventory;
 using AiOps.Mcp.Remoting;
@@ -105,12 +106,14 @@ public class JeaRoleCapabilityTests
         Assert.All(defined, name => Assert.StartsWith("Get-", name, StringComparison.OrdinalIgnoreCase));
     }
 
-    [Fact]
-    public void Scom_role_function_bodies_contain_no_write_operations()
+    [Theory]
+    [InlineData(ScomRole)]
+    [InlineData(FleetRole)]
+    public void Role_function_bodies_contain_no_write_operations(string role)
     {
-        // The wrapper bodies are trusted code running in Full Language mode, so their content
+        // The function bodies are trusted code running in Full Language mode, so their content
         // is itself part of the security boundary: they must only read.
-        var psrc = LoadPsrc(ScomRole);
+        var psrc = LoadPsrc(role);
         foreach (var fn in ((IEnumerable)psrc["FunctionDefinitions"]!).Cast<Hashtable>())
         {
             var body = fn["ScriptBlock"]!.ToString() ?? "";
@@ -254,18 +257,20 @@ public class JeaRoleCapabilityTests
     }
 
     [Fact]
-    public void Fleet_role_exposes_cmdlets_and_nothing_else()
+    public void Fleet_role_exposes_cmdlets_one_approved_function_and_nothing_else()
     {
         // VisibleCmdlets was the only key any test looked at. A FunctionDefinitions block or a
         // VisibleExternalCommands entry pointing at cmd.exe would grant arbitrary execution on
         // every server while all the existing assertions still passed.
         var psrc = LoadPsrc(FleetRole);
 
-        foreach (var key in new[]
-                 { "VisibleFunctions", "VisibleExternalCommands", "VisibleAliases", "FunctionDefinitions", "ScriptsToProcess" })
-        {
+        foreach (var key in new[] { "VisibleExternalCommands", "VisibleAliases", "ScriptsToProcess" })
             Assert.False(psrc.ContainsKey(key), $"Fleet role must not define {key}");
-        }
+
+        // The function's name with '?' for the backslash: with the backslash JEA shows the cmdlet itself.
+        Assert.Equal(["Microsoft.PowerShell.Diagnostics?Get-WinEvent"], ((IEnumerable)psrc["VisibleFunctions"]!).Cast<string>());
+        var function = Assert.Single(((IEnumerable)psrc["FunctionDefinitions"]!).Cast<Hashtable>());
+        Assert.Equal(FleetCommands.GetWinEvent, function["Name"]);
 
         var providers = ((IEnumerable)psrc["VisibleProviders"]!).Cast<string>().OrderBy(x => x).ToList();
         Assert.Equal(["Certificate", "Registry"], providers);
@@ -324,8 +329,9 @@ public class JeaRoleCapabilityTests
     public async Task The_shipped_role_accepts_what_the_server_sends_and_nothing_that_leads_out_of_it()
     {
         // Only Windows PowerShell shows what a pattern keeps out: its providers resolve '..' and read
-        // '/' as '\', and a counter path can name a host. The session is built from the shipped files
-        // in a child process, without the virtual account and the transcript; nothing is registered.
+        // '/' as '\', a counter path can name a host and an event query a log file on another one. The
+        // session is built from the shipped files in a child process, without the virtual account and the
+        // transcript; nothing is registered.
         const string uninstall = @"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
         const string history = @"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\History";
         string[] escapingPaths =
@@ -344,6 +350,25 @@ public class JeaRoleCapabilityTests
             @"Cert:\LocalMachine\My\../Root",
         ];
         string[] otherHosts = [@"\\127.0.0.1\Memory\Available MBytes", @"\\localhost\Memory\Available MBytes"];
+        const string otherLog = @"file://\\127.0.0.1\none$\none.evtx";
+        string[] logFiles =
+        [
+            $"<QueryList><Query Path='{otherLog}'><Select>*</Select></Query></QueryList>",
+            $"<QueryList><Query Path='System'><Select Path='{otherLog}'>*</Select></Query></QueryList>",
+            $"<QueryList><Query Path='System'><Select>*</Select><Suppress Path='{otherLog}'>*</Suppress></Query></QueryList>",
+            $"<QueryList><Query Path='System'><Select>*</Select></Query><Query Path='{otherLog}'><Select>*</Select></Query></QueryList>",
+            $"<QueryList><Query Path='{otherLog.Replace(":", "&#58;").Replace(@"\", "&#x5C;")}'><Select>*</Select></Query></QueryList>",
+            $"<QueryList><Query Path='{otherLog.Replace('\\', '/')}'><Select>*</Select></Query></QueryList>",
+            $"<!DOCTYPE QueryList [<!ENTITY log \"{otherLog}\">]><QueryList><Query Path='&log;'><Select>*</Select></Query></QueryList>",
+            @"<QueryList><Query Path='file://C:\none.evtx'><Select>*</Select></Query></QueryList>",
+            // PowerShell shows XML nodes as properties, so these stand in the way of the element's own Attributes.
+            $"<QueryList><Query Attributes='x' Path='{otherLog}'><Select>*</Select></Query></QueryList>",
+            $"<QueryList><Query xmlns:Attributes='x' Path='{otherLog}'><Select>*</Select></Query></QueryList>",
+            $"<QueryList><Query Path='{otherLog}'><Attributes/><Select>*</Select></Query></QueryList>",
+            $"<QueryList><Query Path='System'><Select Path='{otherLog}'>*<?Attributes x?></Select></Query></QueryList>",
+            $"<QueryList><Query xmlns:Path='{otherLog}'><Select>*</Select></Query></QueryList>",
+        ];
+        const string systemLog = "<QueryList><Query Path='System'><Select>*</Select></Query></QueryList>";
 
         var sent = await CommandsTheServerSendsAsync();
         var escaping = new[] { FleetCommands.GetItem, FleetCommands.GetItemProperty, FleetCommands.GetChildItem }
@@ -351,12 +376,20 @@ public class JeaRoleCapabilityTests
             // One bad element among good ones has to be enough.
             .Concat(otherHosts.Select(path => RemoteCommand.Create(FleetCommands.GetCounter,
                 ("Counter", new[] { @"\Memory\Available MBytes", path }))))
+            .Concat(logFiles.Select(query => RemoteCommand.Create(FleetCommands.GetWinEvent, ("FilterXml", query))))
+            // Neither the cmdlet behind the function nor a read of every log, which it does without a filter.
+            .Append(RemoteCommand.Create("Get-WinEvent", ("FilterXml", systemLog), ("MaxEvents", 1)))
+            .Append(RemoteCommand.Create(FleetCommands.GetWinEvent, ("LogName", "System"), ("MaxEvents", 1)))
+            .Append(RemoteCommand.Create(FleetCommands.GetWinEvent, ("MaxEvents", 1)))
             .ToList();
+        var oneEvent = RemoteCommand.Create(FleetCommands.GetWinEvent, ("FilterXml", systemLog), ("MaxEvents", 1));
 
-        var refused = await RefusedByTheFleetRoleAsync([.. sent, .. escaping]);
+        var objects = await RunInTheFleetRoleAsync([.. sent, .. escaping, oneEvent]);
 
-        Assert.True(!sent.Any(refused.Contains), "The role refuses what the server sends:\n" + Describe(sent.Where(refused.Contains)));
-        Assert.True(escaping.All(refused.Contains), "The role accepts:\n" + Describe(escaping.Where(c => !refused.Contains(c))));
+        Assert.True(sent.All(c => objects[c] is not null), "The role refuses what the server sends:\n" + Describe(sent.Where(c => objects[c] is null)));
+        Assert.True(escaping.All(c => objects[c] is null), "The role accepts:\n" + Describe(escaping.Where(c => objects[c] is not null)));
+        // The body of the function is ours, so it has to be shown that it reads the log.
+        Assert.Equal(1, objects[oneEvent]);
 
         static string Describe(IEnumerable<RemoteCommand> commands) => string.Join("\n", commands.Select(c => JsonSerializer.Serialize(c)));
     }
@@ -392,8 +425,11 @@ public class JeaRoleCapabilityTests
         return sent;
     }
 
-    /// <summary>The commands that never ran because the session does not have them or their parameters may not have these values.</summary>
-    private static async Task<List<RemoteCommand>> RefusedByTheFleetRoleAsync(List<RemoteCommand> commands)
+    /// <summary>
+    /// How many objects each command returned. Null when it never ran, because the session does not have
+    /// it or its parameters may not have these values.
+    /// </summary>
+    private static async Task<Dictionary<RemoteCommand, int?>> RunInTheFleetRoleAsync(List<RemoteCommand> commands)
     {
         var folder = System.IO.Directory.CreateTempSubdirectory("aiops-role-").FullName;
         try
@@ -420,17 +456,21 @@ public class JeaRoleCapabilityTests
                         $null = $shell.AddCommand($part.CommandName)
                         foreach ($parameter in $part.Parameters.PSObject.Properties) { $null = $shell.AddParameter($parameter.Name, $parameter.Value) }
                     }
-                    try { $null = $shell.Invoke() } catch {
+                    try { @($shell.Invoke() -ne $null).Count } catch {
                         # Any other error is one of the command itself, which did run.
                         $reason = $_.Exception.InnerException
-                        if ($reason -is [System.Management.Automation.ParameterBindingException] -or $reason -is [System.Management.Automation.CommandNotFoundException]) { $i }
+                        if ($reason -is [System.Management.Automation.ParameterBindingException] -or $reason -is [System.Management.Automation.CommandNotFoundException]) { 'refused' } else { 0 }
                     }
                     $shell.Dispose()
                 }
                 """);
 
             Assert.True(exitCode == 0 && errors.Length == 0, output + errors);
-            return output.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => commands[int.Parse(line, CultureInfo.InvariantCulture)]).ToList();
+            var lines = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            Assert.Equal(commands.Count, lines.Length);
+            return commands.Zip(lines).ToDictionary(
+                pair => pair.First,
+                pair => pair.Second == "refused" ? (int?)null : int.Parse(pair.Second, CultureInfo.InvariantCulture));
         }
         finally
         {
@@ -443,17 +483,11 @@ public class JeaRoleCapabilityTests
     {
         // -LogName Security would bulk-read the security log, bypassing both the FilterXml
         // discipline (filter runs on the target) and the MCP layer's message truncation.
-        var entry = VisibleCmdlets(LoadPsrc(FleetRole))
-            .OfType<Hashtable>()
-            .Single(h => ((string)h["Name"]!).EndsWith("Get-WinEvent", StringComparison.OrdinalIgnoreCase));
+        var function = ((IEnumerable)LoadPsrc(FleetRole)["FunctionDefinitions"]!).Cast<Hashtable>()
+            .Single(f => (string)f["Name"]! == FleetCommands.GetWinEvent);
 
-        var names = ((IEnumerable)entry["Parameters"]!).Cast<Hashtable>()
-            .Select(p => (string)p["Name"]!)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        Assert.Contains("FilterXml", names);
-        Assert.DoesNotContain("LogName", names);
-        Assert.DoesNotContain("Path", names);
+        var parameters = ((ScriptBlockAst)((ScriptBlock)function["ScriptBlock"]!).Ast).ParamBlock.Parameters;
+        Assert.Equal(["FilterXml", "MaxEvents"], parameters.Select(p => p.Name.VariablePath.UserPath));
     }
 
     private static string LocateRepoFile(string relativePath)

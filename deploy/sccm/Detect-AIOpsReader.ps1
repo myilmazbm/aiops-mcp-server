@@ -26,7 +26,7 @@ trap { continue }
 #     Get-FileHash deploy\jea\AIOpsReader.ps*, deploy\jea\Register-AIOpsReader.ps1 | Format-List Path, Hash
 # The remediation script stages the files from the UNC content source, so the expected values
 # cannot be read from there at discovery time; they are embedded here on purpose.
-$expectedPsrcHash     = '201B5FED57B63AA04FF8FFCBE1AA3391BB0A75EE256BAFB84F645CC3E5404BB6'
+$expectedPsrcHash     = 'CEAA02DD3E790F3E58C9A2A6B11A15E261B9C8A8F45FD4C1905183CD1C3C276E'
 $expectedPsscHash     = 'FBE50E64E432FB9112723478918A0FE5F60D27800BF65EE565C2201C18FA162D'
 $expectedRegisterHash = '9A683A6851537130F19F112006485793BF26B39CAC9D2D0CCB6A28240EA1A182'
 
